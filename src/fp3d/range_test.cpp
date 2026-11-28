@@ -2400,6 +2400,36 @@ void check_weather_cheat()
     fp3d::set_cheats_allowed( false );
 }
 
+// CDDA's debug menu (the `debug` action) opens in a range game only while cheats are allowed
+// (fp3d/cheats.h debug_menu_allowed); whatever it asks is cancelled.
+void check_debug_menu()
+{
+    const auto opens = []() {
+        const std::optional<fp3d::ui_request> r0 = main_loop( 0, 20000 );
+        if( !r0 ) {
+            return -1;
+        }
+        fp3d::queue_action( "debug" );
+        std::optional<fp3d::ui_request> r = fp3d::wait_request( 20000, r0->id );
+        const int opened = r && !r->timed ? 1 : 0;
+        for( int i = 0; i < 10 && r && !r->timed; i++ ) {
+            fp3d::ui_answer cancel;
+            cancel.id = r->id;
+            cancel.cancel = true;
+            fp3d::answer( cancel );
+            r = fp3d::wait_request( 10000, r->id );
+        }
+        return r && r->timed ? opened : -1;
+    };
+    fp3d::set_cheats_allowed( false );
+    const int off = opens();
+    fp3d::set_cheats_allowed( true );
+    const int on = opens();
+    fp3d::set_cheats_allowed( false );
+    check( off == 0 && on == 1, "debug menu: opens in a range game with cheats allowed, not without",
+           "without " + std::to_string( off ) + ", with " + std::to_string( on ) );
+}
+
 namespace fs = std::filesystem;
 
 // The marker file boot puts in the worlds it makes (fp3d/boot.h), here or a folder named like it.
@@ -2795,6 +2825,7 @@ int main( int argc, char **argv )
         check_all_zones();
     }
     check_weather_cheat();
+    check_debug_menu();
     check_resume_refusals( check_reload() );
     check_live_grenade();
     check_death();

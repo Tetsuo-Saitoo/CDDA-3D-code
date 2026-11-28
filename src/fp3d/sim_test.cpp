@@ -35,6 +35,7 @@
 #include "activity_actor_definitions.h"
 #include "avatar.h"
 #include "cached_options.h"
+#include "debug_menu.h"
 #include "calendar.h"
 #include "character_martial_arts.h"
 #include "color.h"
@@ -400,6 +401,9 @@ std::string map_mark_base[2];                    // ... and for "B:g;fp3d base"
 std::string map_mark_raw;                        // scene 79: the note's text as CDDA keeps it
 std::atomic<bool> map_mark_has{ false };         // ... whether there is one
 std::atomic<int> map_mark_radius{ -1 };          // ... and its danger radius, -1 not dangerous
+std::string fault_ids_seen;                      // scene 80: a gun's fault ids as the snapshot sends them, ","-joined
+std::atomic<int> pellets_kept{ -1 };             // scene 81: pellets of the shot answer ask() gave back,
+std::atomic<int> pellets_fixed{ -1 };            // ... bits: 1 the far one dropped, 2 NaN quality worst, 4 part cut
 std::atomic<int> work_ms{ 0 };                   // ... and how long it took
 vehicle *work_car = nullptr;                     // sim thread only: scene 63's car, until scene 66
 vehicle *work_machine = nullptr;                 // sim thread only: scene 67's appliance, until scene 66
@@ -2698,6 +2702,37 @@ void observe()
             map_state = state;
             break;
         }
+        case 81: {
+            // A shot request with more pellets than allowed, answered with more still and some bad ones.
+            fp3d::ui_request q;
+            q.kind = fp3d::request_kind::shot;
+            q.title = "fp3d pellets";
+            q.pellets.assign( 100, 1.0f );
+            const fp3d::ui_answer a = fp3d::ask( q );
+            pellets_kept = a.shot ? static_cast<int>( a.shot->pellets.size() ) : -1;
+            int fixed = 0;
+            if( a.shot && a.shot->pellets.size() >= 3 ) {
+                const auto &ps = a.shot->pellets;
+                fixed |= !ps[0] ? 1 : 0;
+                fixed |= ps[1] && ps[1]->quality == 0.99f ? 2 : 0;
+                fixed |= ps[2] && ps[2]->part.size() <= 64 && ps[2]->quality == 0.0f ? 4 : 0;
+            }
+            pellets_fixed = fixed;
+            break;
+        }
+        case 80: {
+            // A gun with a known fault and ids no fault has (a save can carry any): only the known one is sent.
+            item gun( itype_id( "glock_19" ) );
+            gun.faults.insert( fault_id( "fault_stovepipe" ) );
+            gun.faults.insert( fault_id( "fp3d_no_such_fault" ) );
+            gun.faults.insert( fault_id( std::string( "fault_" ) + '\x01' + "x" ) );
+            fault_ids_seen.clear();
+            for( const std::string &f : fp3d::gun_fault_ids( gun ) ) {
+                fault_ids_seen += ( fault_ids_seen.empty() ? "" : "," ) + f;
+            }
+            gun.faults.clear();
+            break;
+        }
         case 79: {
             // The note on the scene-78 cell as CDDA keeps it; still no overmap under the far page.
             const tripoint_abs_omt c( map_mark_at[0], map_mark_at[1], map_at[2] );
@@ -4956,13 +4991,20 @@ static bool run_action_checks()
            "actions off the allow-list dropped",
            std::to_string( refused ) + " of " + std::to_string( not_allowed.size() ) + " refused" +
            ( ra ? std::string( ra->timed ? "" : ", a screen opened" ) + ( listed ? "" : ", listed" ) : ", no request" ) );
-    // With cheats allowed the debug menu opens (a menu request); it is closed again.
+    // With cheats allowed it stays dropped outside a range game (this one isn't): the debug menu needs both
+    // (fp3d/cheats.h debug_menu_allowed; range_test.cpp opens it). Its export and import entries never run here.
     fp3d::set_cheats_allowed( true );
-    bool debug_menu = false;
+    bool debug_dropped = false;
     if( ra && ra->timed ) {
         fp3d::queue_action( "debug" );
         ra = fp3d::wait_request( 20000, ra->id );
-        debug_menu = ra && !ra->timed && ra->kind == fp3d::request_kind::menu;
+        evs.clear();
+        fp3d::drain_events( evs );
+        debug_dropped = ra && ra->timed &&
+                        std::find( ra->actions.begin(), ra->actions.end(), "debug" ) == ra->actions.end() &&
+        std::any_of( evs.begin(), evs.end(), []( const fp3d::event & e ) {
+            return e.kind == fp3d::event_kind::message && e.text == "Can't do that here: debug";
+        } );
         for( int i = 0; i < 10 && ra && !ra->timed; i++ ) {
             fp3d::ui_answer cancel;
             cancel.id = ra->id;
@@ -4971,8 +5013,19 @@ static bool run_action_checks()
             ra = fp3d::wait_request( 10000, ra->id );
         }
     }
+    const bool debug_rules = !fp3d::debug_menu_allowed() && fp3d::action_allowed( "DEFAULTMODE", "debug", true ) &&
+                             !fp3d::action_allowed( "DEFAULTMODE", "debug", false );
+    using debug_menu::debug_menu_index;
+    const bool entries = fp3d::debug_entry_refused( debug_menu_index::EXPORT_SELF ) &&
+                         fp3d::debug_entry_refused( debug_menu_index::EXPORT_FOLLOWER ) &&
+                         fp3d::debug_entry_refused( debug_menu_index::IMPORT_FOLLOWER ) &&
+                         fp3d::debug_entry_refused( debug_menu_index::VEHICLE_EXPORT ) &&
+                         !fp3d::debug_entry_refused( debug_menu_index::WISH ) &&
+                         !fp3d::debug_entry_refused( debug_menu_index::QUICK_SETUP );
     fp3d::set_cheats_allowed( cheats_were );
-    check( debug_menu && ra && ra->timed, "debug menu only while cheats are allowed", "" );
+    check( debug_dropped && debug_rules && entries && ra && ra->timed,
+           "debug menu: not outside a range game, cheats or not", std::string( debug_dropped ? "" : "opened" ) +
+           ( debug_rules ? "" : " rules" ) + ( entries ? "" : " entries" ) );
     if( !ra || !ra->timed ) {
         return false;
     }
@@ -5029,6 +5082,62 @@ static bool run_action_checks()
            highlighted_text );
 
     return failed == 0;
+}
+
+// A gun's fault ids in the snapshot (fp3d/snapshot.h gun_fault_ids): known ones only. Scene 80.
+static bool run_fault_id_checks()
+{
+    std::optional<fp3d::ui_request> at = fp3d::wait_request( 5000 );
+    bool back = false;
+    if( at && at->timed ) {
+        hand_setup = 80;
+        fp3d::queue_action( "no_such_action" );   // dropped: the scene runs before the request asked again
+        at = fp3d::wait_request( 20000, at->id );
+        back = at && at->timed;
+    }
+    const bool ok = back && fault_ids_seen == "fault_stovepipe";
+    std::printf( "  gun faults: %-46s %s %s\n", "only known fault ids sent", ok ? "PASS" : "FAIL",
+                 fault_ids_seen.c_str() );
+    return ok;
+}
+
+// Pellets in shot requests and answers (fp3d/bridge.h max_shot_pellets): capped both ways, each answer checked as
+// the shot is. Scene 81 asks the request itself.
+static bool run_pellet_cap_checks()
+{
+    std::optional<fp3d::ui_request> at = fp3d::wait_request( 5000 );
+    size_t asked = 0;
+    bool back = false;
+    if( at && at->timed ) {
+        hand_setup = 81;
+        fp3d::queue_action( "no_such_action" );   // dropped: the scene runs before the request asked again
+        at = fp3d::wait_request( 20000, at->id );
+        if( at && at->kind == fp3d::request_kind::shot && at->title == "fp3d pellets" ) {
+            asked = at->pellets.size();
+            fp3d::ui_answer a;
+            a.id = at->id;
+            fp3d::shot_answer s;
+            s.end = fp3d::ui_point{ 0, 0, 0 };
+            s.quality = 0.5f;
+            fp3d::pellet_answer p;
+            p.end = s.end;
+            p.quality = 0.5f;
+            s.pellets.assign( 100, p );
+            s.pellets[0]->end.x = INT_MAX;
+            s.pellets[1]->quality = std::nanf( "" );
+            s.pellets[2]->part = std::string( 300, 'p' );
+            s.pellets[2]->quality = -4.0f;
+            a.shot = s;
+            fp3d::answer( a );
+            at = fp3d::wait_request( 20000, at->id );
+        }
+        back = at && at->timed;
+    }
+    const bool ok = back && asked == fp3d::max_shot_pellets &&
+                    pellets_kept.load() == static_cast<int>( fp3d::max_shot_pellets ) && pellets_fixed.load() == 7;
+    std::printf( "  pellets: %-49s %s asked %zu, kept %d, fixed %d\n", "capped and checked both ways",
+                 ok ? "PASS" : "FAIL", asked, pellets_kept.load(), pellets_fixed.load() );
+    return ok;
 }
 
 // Input validation for names in play (fp3d/chargen.h): scene 33 on the sim thread. Run last on this game.
@@ -7959,6 +8068,25 @@ static bool run_cheat_checks()
     check( hit.torso_hp_lost == 0, "invincible: a hit does nothing", std::to_string( hit.torso_hp_lost ) );
     check( hit.carry_kg >= 10000, "no weight limit", std::to_string( hit.carry_kg ) + " kg" );
     check( r && after.ammo >= 15, "unlimited ammo refills the empty Glock", std::to_string( after.ammo ) );
+    if( !r ) {
+        return false;
+    }
+
+    // Disallowed, the fork's own cheats (a value on the avatar, kept in saves) read as off and don't act; the trait
+    // ones stay on. Allowed again, they are back. No turn passes (a dropped action asks again).
+    const uint32_t own = ( 1U << static_cast<int>( fp3d::cheat::unlimited_ammo ) ) |
+                         ( 1U << static_cast<int>( fp3d::cheat::unstoppable ) );
+    fp3d::set_cheats_allowed( false );
+    fp3d::queue_action( "no_such_action" );
+    r = fp3d::wait_request( 20000, r->id );
+    const uint32_t disallowed = fp3d::latest_cheats().on;
+    fp3d::set_cheats_allowed( true );
+    if( r ) {
+        fp3d::queue_action( "no_such_action" );
+        r = fp3d::wait_request( 20000, r->id );
+    }
+    check( r && disallowed == ( all & ~own ) && fp3d::latest_cheats().on == all, "disallowed: own cheats off",
+           std::to_string( disallowed ) );
     if( !r ) {
         return false;
     }
@@ -13177,7 +13305,7 @@ int main()
     const bool work_ok = cargo_ok && run_vehicle_work_checks();
     const bool map_ok = work_ok && run_overmap_checks();
     const bool notes_ok = map_ok && run_map_note_checks();
-    const bool names_ok = notes_ok && run_name_checks();
+    const bool names_ok = notes_ok && run_fault_id_checks() && run_pellet_cap_checks() && run_name_checks();
     const bool resume_ok = run_range_resume_checks();
     // While the game thread waits for its next answer (CDDA's log is still open).
     const bool boot_ok = run_boot_progress_checks();

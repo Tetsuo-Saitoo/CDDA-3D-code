@@ -18,6 +18,7 @@
 #include "coordinates.h"
 #include "creature.h"
 #include "creature_tracker.h"
+#include "debug_menu.h"
 #include "effect.h"
 #include "fp3d/arrival.h"
 #include "fp3d/bridge.h"
@@ -320,6 +321,18 @@ bool cheats_allowed()
     return r.allowed;
 }
 
+bool debug_menu_allowed()
+{
+    return cheats_allowed() && range_active();
+}
+
+bool debug_entry_refused( debug_menu::debug_menu_index entry )
+{
+    using debug_menu::debug_menu_index;
+    return entry == debug_menu_index::VEHICLE_EXPORT || entry == debug_menu_index::IMPORT_FOLLOWER ||
+           entry == debug_menu_index::EXPORT_FOLLOWER || entry == debug_menu_index::EXPORT_SELF;
+}
+
 void reset_cheats()
 {
     requests &r = reqs();
@@ -584,8 +597,9 @@ cheats_view latest_cheats()
 
 bool cheat_on( const avatar &u, cheat c )
 {
+    // The fork's own cheats (an avatar value, kept in the save) act only while cheats are allowed.
     if( const std::string *value = value_of( c ) ) {
-        return u.maybe_get_value( *value ) != nullptr;
+        return cheats_allowed() && u.maybe_get_value( *value ) != nullptr;
     }
     const std::vector<trait_id> ts = traits_of( c );
     if( ts.empty() ) {

@@ -237,7 +237,7 @@ void set_active( bool on )
     bridge_active.store( on );
 }
 
-bool action_allowed( const std::string &context, const std::string &action, bool cheats )
+bool action_allowed( const std::string &context, const std::string &action, bool debug_menu )
 {
     if( context != "DEFAULTMODE" ) {
         return true;
@@ -254,7 +254,7 @@ bool action_allowed( const std::string &context, const std::string &action, bool
         return true;
     }
     if( action == "debug" ) {
-        return cheats;
+        return debug_menu;
     }
     return std::any_of( std::begin( allowed ), std::end( allowed ), [&action]( const char *name ) {
         return action == name;
@@ -326,6 +326,9 @@ ui_answer ask( ui_request req )
 {
     if( in_query ) {
         throw query_prompt();
+    }
+    if( req.pellets.size() > max_shot_pellets ) {
+        req.pellets.resize( max_shot_pellets );
     }
     {
         // A request: the count of idle polls starts again (idle_poll).
@@ -498,6 +501,19 @@ ui_answer ask( ui_request req )
         a.shot->fly = a.shot->fly && kind == request_kind::target;
         if( kind == request_kind::swing ) {
             a.shot->pellets.clear();
+        }
+        // Pellets as the shot itself: at most max_shot_pellets, each somewhere real with a usable quality.
+        if( a.shot->pellets.size() > max_shot_pellets ) {
+            a.shot->pellets.resize( max_shot_pellets );
+        }
+        for( std::optional<pellet_answer> &p : a.shot->pellets ) {
+            if( p && !( coord_ok( p->end.x ) && coord_ok( p->end.y ) && coord_ok( p->end.z ) ) ) {
+                p.reset();
+            }
+            if( p ) {
+                p->part = sanitize_text( p->part, 64 );
+                p->quality = std::isfinite( p->quality ) ? std::clamp( p->quality, 0.0f, 0.99f ) : 0.99f;
+            }
         }
     }
     return a;

@@ -463,7 +463,7 @@ const std::string &input_context::handle_input( const int timeout )
         req.context = category;
         // FP3D: the action allow-list (fp3d/bridge.h): only what a client is meant to send here
         for( const std::string &name : registered_actions ) {
-            if( fp3d::action_allowed( category, name, fp3d::cheats_allowed() ) ) {
+            if( fp3d::action_allowed( category, name, fp3d::debug_menu_allowed() ) ) {
                 req.actions.push_back( name );
             }
         }
@@ -492,7 +492,7 @@ const std::string &input_context::handle_input( const int timeout )
             const std::string wanted = a.timed_out ? "pause" : a.cancel ? "QUIT" : a.action;
             const auto it = std::find( registered_actions.begin(), registered_actions.end(), wanted );
             if( it != registered_actions.end() &&
-                fp3d::action_allowed( category, wanted, fp3d::cheats_allowed() ) ) {
+                fp3d::action_allowed( category, wanted, fp3d::debug_menu_allowed() ) ) {
                 return *it;
             }
             // A queued action that isn't valid here is dropped; tell the client why.

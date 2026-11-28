@@ -19,6 +19,7 @@
 #include "fp3d/bridge.h"
 
 class Creature;
+class item;
 class map;
 class vehicle;
 
@@ -335,6 +336,8 @@ std::string client_text( const std::string &raw, size_t max_columns, size_t max_
 // `s` without CDDA's colour tags (`<color_...>` up to its `>`, and `</color>`), in one pass; never longer than
 // `s`. A `<color_` with no `>` after it is kept as it is.
 std::string strip_color_tags( const std::string &s );
+// The fault ids `gun` has as the snapshot sends them (gun_view::faults): known ones only, at most max_gun_faults.
+std::vector<std::string> gun_fault_ids( const item &gun );
 
 // CDDA's morale screen, for the HUD's mood line.
 constexpr size_t max_mood_entries = 12;

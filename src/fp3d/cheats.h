@@ -31,6 +31,10 @@
 
 class avatar;
 class Character;
+namespace debug_menu
+{
+enum class debug_menu_index : int;
+} // namespace debug_menu
 
 namespace fp3d
 {
@@ -43,9 +47,15 @@ const char *cheat_name( cheat c );
 std::optional<cheat> cheat_from_name( const std::string &name );
 
 // Client side. Cheats and test kits are refused until the client allows them (the test range, or the player's
-// own debug switch); off at start. Turning it off drops requests not applied yet. Cheats already on stay on.
+// own debug switch); off at start. Turning it off drops requests not applied yet. Cheats already on stay on, but
+// unlimited_ammo and unstoppable (the fork's own, cheat_on) act and read as on only while allowed.
 void set_cheats_allowed( bool on );
 bool cheats_allowed();
+// CDDA's debug menu (the `debug` action, bridge.h action_allowed): only while cheats are allowed in a range game
+// (test_range.h range_active). Sim thread.
+bool debug_menu_allowed();
+// Debug menu entries a client's debug menu doesn't run (debug_menu.cpp): export and import by name.
+bool debug_entry_refused( debug_menu::debug_menu_index entry );
 // Between two games: not allowed, nothing asked, no range operation or result, no kit given, nothing published as
 // on (seq and range operation ids keep counting).
 void reset_cheats();

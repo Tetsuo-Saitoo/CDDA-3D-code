@@ -148,6 +148,20 @@ uint8_t clamp_u8( double v )
 
 } // namespace
 
+std::vector<std::string> gun_fault_ids( const item &gun )
+{
+    std::vector<std::string> out;
+    for( const fault_id &f : gun.faults ) {
+        if( out.size() >= max_gun_faults ) {
+            break;
+        }
+        if( !f.str().empty() && f.str().size() <= max_fault_id_bytes && f.is_valid() ) {
+            out.push_back( f.str() );
+        }
+    }
+    return out;
+}
+
 std::string strip_color_tags( const std::string &s )
 {
     static const std::string open = "<color_";
@@ -912,14 +926,7 @@ void capture_player( avatar &u, player_view &pv, std::unordered_set<uint64_t> &s
             g.rounds = std::clamp( w->ammo_remaining(), 0, 100000 );
         }
         // Every fault it has, not only the type's potential ones (a save or a mod can add others).
-        for( const fault_id &f : w->faults ) {
-            if( g.faults.size() >= max_gun_faults ) {
-                break;
-            }
-            if( !f.str().empty() && f.str().size() <= max_fault_id_bytes ) {
-                g.faults.push_back( f.str() );
-            }
-        }
+        g.faults = gun_fault_ids( *w );
         // item::gun_noise's own test: a mod that takes noise off (loudness_modifier < 0) or scales it down
         // (loudness_multiplier < 1). gunmods() lists built-in mods too (an integral suppressor, hk_mp5sd).
         for( const item *mod : w->gunmods() ) {

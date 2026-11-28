@@ -139,6 +139,7 @@
 #include "worldfactory.h"
 #include "zzip.h"
 #include "zzip_stack.h"
+#include "fp3d/cheats.h" // FP3D:
 
 static const achievement_id achievement_achievement_arcade_mode( "achievement_arcade_mode" );
 
@@ -4056,6 +4057,11 @@ void debug()
     }
 
     if( !action ) {
+        return;
+    }
+    // FP3D: entries a client's debug menu doesn't run (fp3d/cheats.h debug_entry_refused)
+    if( fp3d::active() && fp3d::debug_entry_refused( *action ) ) {
+        add_msg( m_info, _( "Not available here." ) );
         return;
     }
 
