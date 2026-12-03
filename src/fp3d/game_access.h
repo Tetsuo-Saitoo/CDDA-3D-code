@@ -29,6 +29,10 @@ class fp3d_game_access
         static void examine( game &g, const tripoint_bub_ms &p ) {
             g.examine( p );
         }
+        // CDDA's reload of one item (its ammo menu when `prompt`), what reload_wielded() does for the wielded one.
+        static void reload( game &g, item_location &loc, bool prompt ) {
+            g.reload( loc, prompt );
+        }
         // game::save() plus the counters quicksave() resets. Run it at the main loop, like quicksave.
         static bool save_game( game &g ) {
             if( !g.save() ) {

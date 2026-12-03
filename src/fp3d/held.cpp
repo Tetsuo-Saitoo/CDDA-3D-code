@@ -6,6 +6,7 @@
 #include <utility>
 #include <vector>
 
+#include "activity_actor_definitions.h"
 #include "avatar.h"
 #include "avatar_action.h"
 #include "bodypart.h"
@@ -13,20 +14,24 @@
 #include "coordinates.h"
 #include "creature_tracker.h"
 #include "enums.h"
+#include "flag.h"
 #include "fp3d/bridge.h"
 #include "fp3d/cheats.h"
 #include "fp3d/game_access.h"
 #include "fp3d/hands.h"
 #include "fp3d/item_hands.h"
 #include "fp3d/points.h"
+#include "fp3d/shot.h"
 #include "fp3d/snapshot.h"
 #include "fp3d/vehicle_work.h"
 #include "game.h"
 #include "game_inventory.h"
+#include "gun_mode.h"
 #include "handle_liquid.h"
 #include "input_context.h"
 #include "item.h"
 #include "item_location.h"
+#include "itype.h"
 #include "map.h"
 #include "map_selector.h"
 #include "mapdata.h"
@@ -35,6 +40,7 @@
 #include "mtype.h"
 #include "output.h"
 #include "player_activity.h"
+#include "ranged.h"
 #include "string_formatter.h"
 #include "translation.h"
 #include "translations.h"
@@ -55,6 +61,10 @@ const std::string token_value = "fp3d_offhand_token";
 const std::string hold_action = "fp3d_hold_off";
 const std::string stow_action = "fp3d_stow_off";
 const std::string use_prefix = "fp3d_use_";
+const std::string fire_off_action = "fp3d_fire_off";
+const json_character_flag json_flag_CANNOT_ATTACK( "CANNOT_ATTACK" );
+const trait_id trait_BRAWLER( "BRAWLER" );
+const trait_id trait_GUNSHY( "GUNSHY" );
 const quality_id qual_HOSE( "HOSE" );
 const activity_id ACT_FILL_LIQUID( "ACT_FILL_LIQUID" );
 constexpr size_t max_name_bytes = 128;
@@ -62,6 +72,7 @@ constexpr size_t max_name_bytes = 128;
 std::mutex held_mutex;
 held_view held_latest;
 uint64_t held_seq = 0;
+bool aiming_offhand = false;   // aim_hand_scope
 
 bool starts_with( const std::string &s, const std::string &p )
 {
@@ -172,6 +183,86 @@ bool stow( avatar &u )
         m->erase_var( offhand_var );
     }
     u.remove_value( token_value );
+    return true;
+}
+
+// Why `gun`, held in the off hand when `offhand`, can't fire now in its current mode ("" = it can): CDDA's fire
+// checks (gunmode_checks_common, gunmode_checks_weapon, fire_wielded_weapon's ammo check), quietly.
+std::string held_gun_refusal( avatar &u, const map &here, const item &gun, bool offhand )
+{
+    const gun_mode m = gun.gun_current_mode();
+    if( !m || m.melee() ) {
+        return string_format( _( "Your %s is set for a reach attack, not a shot." ), gun.tname() );
+    }
+    if( offhand ) {
+        const std::string one_hand = one_hand_fire_refusal( gun );
+        if( !one_hand.empty() ) {
+            return one_hand;
+        }
+    }
+    if( gun.has_ammo_data() && !gun.ammo_types().count( gun.loaded_ammo().ammo_type() ) ) {
+        return string_format( _( "The %s can't be fired while loaded with incompatible ammunition %s" ), gun.tname(),
+                              gun.ammo_current()->nname( 1 ) );
+    }
+    // A RELOAD_AND_SHOOT gun loads as its own aim begins; fired from the other gun's aim it must be loaded already.
+    if( m->has_flag( flag_RELOAD_AND_SHOOT ) && !m->ammo_remaining() ) {
+        return string_format( _( "Your %s isn't loaded." ), gun.tname() );
+    }
+    std::vector<std::string> messages;
+    const bool common = gunmode_checks_common( u, here, messages, m );
+    if( !gunmode_checks_weapon( u, here, messages, m ) || !common ) {
+        return messages.empty() ? string_format( _( "You can't currently fire your %s." ), gun.tname() ) :
+               messages.front();
+    }
+    return {};
+}
+
+// CDDA's fire (handle_action.cpp fire(), avatar_action::fire_wielded_weapon) for the off-hand gun: the same checks
+// and messages, then CDDA's aim activity for that gun.
+bool fire_off( avatar &u )
+{
+    const item_location off = offhand_item( u );
+    if( off && off->is_gunmod() ) {
+        u.add_msg_if_player( m_info, _( "The %s must be attached to a gun, it can not be fired separately." ),
+                             off->tname() );
+        return false;
+    }
+    const item_location gun = offhand_gun( u );
+    if( !gun ) {
+        u.add_msg_if_player( m_info, _( "You aren't holding a gun in your off hand." ) );
+        return false;
+    }
+    if( u.has_flag( json_flag_CANNOT_ATTACK ) ) {
+        u.add_msg_if_player( m_info, _( "You are incapable of attacking!" ) );
+        return false;
+    }
+    if( !u.try_break_relax_gas( _( "Your willpower asserts itself, and so do you!" ),
+                                _( "You're too pacified to strike anything…" ) ) ) {
+        return false;
+    }
+    if( u.has_trait( trait_BRAWLER ) ) {
+        u.add_msg_if_player( m_bad, _( "You refuse to use ranged weapons." ) );
+        return false;
+    }
+    if( u.has_trait( trait_GUNSHY ) && gun->is_firearm() ) {
+        u.add_msg_if_player( m_bad, _( "You refuse to use firearms." ) );
+        return false;
+    }
+    if( gun->gun_current_mode().melee() ) {
+        u.add_msg_if_player( m_info, _( "Your %s is set for a reach attack, not a shot." ), gun->tname() );
+        return false;
+    }
+    const std::string one_hand = one_hand_fire_refusal( *gun );
+    if( !one_hand.empty() ) {
+        u.add_msg_if_player( m_info, one_hand );
+        return false;
+    }
+    if( gun->has_ammo_data() && !gun->ammo_types().count( gun->loaded_ammo().ammo_type() ) ) {
+        u.add_msg_if_player( m_info, _( "The %s can't be fired while loaded with incompatible ammunition %s" ),
+                             gun->tname(), gun->ammo_current()->nname( 1 ) );
+        return false;
+    }
+    u.assign_activity( aim_activity_actor::use_offhand() );
     return true;
 }
 
@@ -457,6 +548,7 @@ void register_held_actions( input_context &ctxt )
     ctxt.register_action( stairs_action_name, no_translation( "use the stairs there" ) );
     ctxt.register_action( vehicle_work_action_name, no_translation( "work on the vehicle there" ) );
     ctxt.register_action( stow_action, no_translation( "put away what the off hand holds" ) );
+    ctxt.register_action( fire_off_action, no_translation( "fire the gun in the off hand" ) );
     for( const std::string &d : hand_dir_names() ) {
         ctxt.register_action( use_prefix + d, no_translation( "use what you hold on what you face" ) );
     }
@@ -465,7 +557,8 @@ void register_held_actions( input_context &ctxt )
 
 bool is_held_action( const std::string &action )
 {
-    return action == hold_action || action == stow_action || starts_with( action, use_prefix ) ||
+    return action == hold_action || action == stow_action || action == fire_off_action ||
+           starts_with( action, use_prefix ) ||
            is_item_action( action ) || action == stairs_action_name || action == vehicle_work_action_name;
 }
 
@@ -485,6 +578,9 @@ bool held_action( avatar &u, const std::string &action )
     }
     if( action == stow_action ) {
         return stow( u );
+    }
+    if( action == fire_off_action ) {
+        return fire_off( u );
     }
     int dx = 0;
     int dy = 0;
@@ -541,6 +637,87 @@ item_location offhand_item( avatar &u )
     }
     std::vector<item_location> marked = marked_items( u );
     return marked.empty() ? item_location() : marked.front();
+}
+
+item_location offhand_gun( avatar &u )
+{
+    const item_location off = offhand_item( u );
+    return off && off->is_gun() && !off->is_gunmod() ? off : item_location();
+}
+
+std::string one_hand_fire_refusal( const item &gun )
+{
+    const gun_mode m = gun.gun_current_mode();
+    if( gun.has_flag( flag_FIRE_TWOHAND ) || ( m && m->has_flag( flag_FIRE_TWOHAND ) ) ) {
+        return string_format( _( "You need two free hands to fire your %s." ), gun.tname() );
+    }
+    return {};
+}
+
+item_location aimed_gun( const Character &who )
+{
+    if( aiming_offhand && who.is_avatar() ) {
+        return offhand_gun( get_avatar() );
+    }
+    return who.get_wielded_item();
+}
+
+aim_hand_scope::aim_hand_scope( bool offhand ) : previous_( aiming_offhand )
+{
+    aiming_offhand = offhand;
+}
+
+aim_hand_scope::~aim_hand_scope()
+{
+    aiming_offhand = previous_;
+}
+
+const item *fire_other_candidate( avatar &u, const map &here, bool aim_offhand, const tripoint_bub_ms &from,
+                                  const tripoint_bub_ms &at )
+{
+    const aim_hand_scope hand( !aim_offhand );
+    const item_location gun = aimed_gun( u );
+    if( !gun || !gun->is_gun() || gun->is_gunmod() || !held_gun_refusal( u, here, *gun, !aim_offhand ).empty() ||
+        gun->has_fault_flag( "RUINED_GUN" ) || gun->has_fault_flag( "OVERHEATED_GUN" ) ) {
+        return nullptr;
+    }
+    const item *fires = gun->gun_current_mode().target;
+    return fires != nullptr && rl_dist( from, at ) <= fires->gun_range( &u ) ? gun.get_item() : nullptr;
+}
+
+void reload_offhand_gun( item_location &gun )
+{
+    if( !gun || !gun->is_reloadable() ) {
+        get_avatar().add_msg_if_player( _( "You aren't holding something you can reload." ) );
+        return;
+    }
+    fp3d_game_access::reload( *g, gun, true );
+}
+
+void fire_other_gun( Character &who, map &here, const tripoint_bub_ms &target, bool aim_offhand )
+{
+    const aim_hand_scope hand( !aim_offhand );
+    item_location gun = who.is_avatar() ? aimed_gun( who ) : item_location();
+    std::string why;
+    if( !gun || !gun->is_gun() || gun->is_gunmod() ) {
+        why = _( "You aren't holding a gun in your other hand." );
+    } else {
+        why = held_gun_refusal( get_avatar(), here, *gun, !aim_offhand );
+    }
+    if( !why.empty() ) {
+        who.add_msg_if_player( m_info, why );
+        clear_shot_plan();
+        return;
+    }
+    // CDDA's checks as an aim with it begins (ruined, jammed, overheated, a quick fix of a simple fault) and as it
+    // fires (can_fire_weapon), with their messages.
+    if( !aim_activity_actor().check_gun_ability_to_shoot( who, *gun ) ||
+        !avatar_action::can_fire_weapon( get_avatar(), here, *gun ) ) {
+        clear_shot_plan();
+        return;
+    }
+    gun_mode m = gun->gun_current_mode();
+    who.fire_gun( here, target, m.qty, *m, item_location() );
 }
 
 bool watched_activity( const avatar &u )

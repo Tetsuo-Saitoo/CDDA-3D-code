@@ -1026,6 +1026,139 @@ void unstop_look()
     unstop_view.turn = to_turn<int>( calendar::turn );
 }
 
+// The off-hand gun and fire mode checks' scenes (hand_setup 82 to 85, run_fire_mode_checks).
+const std::string fm_var = "fp3d_fire_mode_test";    // on every item the scenes make
+std::atomic<int> fm_state{ 0 };                      // the last scene: 1 wielded, 2 held, 4 zombie, 8 spare; 16 put back
+std::atomic<uint64_t> fm_main_uid{ 0 };              // the wielded Glock 18C
+std::atomic<uint64_t> fm_off_uid{ 0 };               // what the off hand holds
+std::atomic<uint64_t> fm_spare_uid{ 0 };             // scene 82: a loaded Glock 19 carried, not held
+std::atomic<int> fm_sling_rounds{ -1 };              // scene 83: pebbles in the held slingshot before loading it,
+std::atomic<int> fm_sling_held{ -1 };                // ... and after
+bool fm_saved = false;                               // sim thread only: the weapon from before is kept
+std::optional<item> fm_saved_weapon;                 // ... (none: nothing was wielded)
+
+// 82: a Glock 18C (semi-auto, auto) wielded with 10 rounds, another held in the off hand with 8, a Glock 19 with 5
+// carried and not held, a zombie 3 squares west that never moves and doesn't die; the floor clear and walled in all
+// round. 83: the off hand holds a slingshot with a pebble (FIRE_TWOHAND, light enough for one hand), no Glock 19.
+// 84: an empty Glock 19 there. 85: what the scenes made gone, the weapon from before back.
+void fire_mode_scene( int scene )
+{
+    avatar &u = get_avatar();
+    map &here = get_map();
+    const tripoint_bub_ms p = u.pos_bub( here );
+    g->clear_zombies();
+    u.remove_items_with( []( const item & it ) {
+        return it.has_var( fm_var );
+    } );
+    fm_main_uid = 0;
+    fm_off_uid = 0;
+    fm_spare_uid = 0;
+    if( scene == 85 ) {
+        if( fm_saved ) {
+            if( fm_saved_weapon ) {
+                u.set_wielded_item( *fm_saved_weapon );
+            } else {
+                u.remove_weapon();
+            }
+        }
+        fm_saved = false;
+        fm_saved_weapon.reset();
+        here.build_map_cache( p.z() );
+        fm_state = 16;
+        return;
+    }
+    if( !fm_saved ) {
+        const item_location w = u.get_wielded_item();
+        fm_saved_weapon = w ? std::optional<item>( *w ) : std::nullopt;
+        fm_saved = true;
+    }
+    if( !u.has_trait( trait_DEBUG_NIGHTVISION ) ) {
+        u.set_mutation( trait_DEBUG_NIGHTVISION );
+    }
+    for( int dx = -7; dx <= 3; dx++ ) {
+        for( int dy = -4; dy <= 4; dy++ ) {
+            const tripoint_bub_ms q = p + tripoint_rel_ms( dx, dy, 0 );
+            if( !here.inbounds( q ) || here.veh_at( q ) ) {
+                continue;
+            }
+            const bool rim = dx == -7 || dx == 3 || dy == -4 || dy == 4;
+            here.furn_set( q, furn_str_id::NULL_ID() );
+            here.ter_set( q, rim ? ter_t_concrete_wall : ter_t_floor );
+            std::vector<field_type_id> fields;
+            for( const auto &fd : here.field_at( q ) ) {
+                fields.push_back( fd.first );
+            }
+            for( const field_type_id &fd : fields ) {
+                here.remove_field( q, fd );
+            }
+            if( q != p ) {
+                here.i_clear( q );
+            }
+        }
+    }
+    u.set_all_parts_hp_to_max();
+    u.clear_effects();
+    u.recoil = 0.0;
+    const auto made = []( const char *type ) {
+        item it = item( itype_id( type ) );
+        it.set_var( fm_var, 1 );
+        it.set_flag( flag_NEVER_JAMS );   // every round fires (no random malfunction)
+        return it;
+    };
+    // Carried, never wielded or dropped: with no room left, a backpack for the scene's things.
+    const auto carry = [&u]( const item & it ) {
+        item_location at = u.i_add( it, true, nullptr, nullptr, false, false, true );
+        if( !at ) {
+            item pack = item( itype_backpack );
+            pack.set_var( fm_var, 1 );
+            u.wear_item( pack, false );
+            at = u.i_add( it, true, nullptr, nullptr, false, false, true );
+        }
+        return at;
+    };
+    item main_gun = made( "glock_18c" );
+    main_gun.ammo_set( itype_9mm, 10 );
+    u.set_wielded_item( main_gun );
+    int state = 0;
+    if( item_location w = u.get_wielded_item() ) {
+        fm_main_uid = fp3d::item_handle( *w );
+        state |= 1;
+    }
+    item off = made( scene == 82 ? "glock_18c" : scene == 83 ? "slingshot" : "glock_19" );
+    if( scene == 82 ) {
+        off.ammo_set( itype_9mm, 8 );
+    }
+    if( item_location held = carry( off ) ) {
+        if( fp3d::hold_carried( u, held ).empty() ) {
+            fm_off_uid = fp3d::item_handle( *held );
+            state |= 2;
+        }
+        // The slingshot is loaded once carried: put into a pocket, CDDA spills its open magazine.
+        if( scene == 83 ) {
+            fm_sling_rounds = held->ammo_remaining();
+            held->put_in( item( itype_pebble, calendar::turn, 1 ), pocket_type::MAGAZINE );
+            fm_sling_held = held->ammo_remaining();
+        }
+    }
+    if( scene == 82 ) {
+        item spare = made( "glock_19" );
+        spare.ammo_set( itype_9mm, 5 );
+        if( item_location at = carry( spare ) ) {
+            fm_spare_uid = fp3d::item_handle( *at );
+            state |= 8;
+        }
+    }
+    if( monster *const z = g->place_critter_at( mon_zombie, p + tripoint_rel_ms( -3, 0, 0 ) ) ) {
+        z->set_moves( -1000000 );
+        z->set_hp( UNSTOP_HP );
+        state |= 4;
+    }
+    Messages::clear_messages();
+    here.invalidate_map_cache( p.z() );
+    here.build_map_cache( p.z() );
+    fm_state = state;
+}
+
 void observe()
 {
     observe_calls++;
@@ -2702,6 +2835,18 @@ void observe()
             map_state = state;
             break;
         }
+        case 82:
+            fire_mode_scene( 82 );
+            break;
+        case 83:
+            fire_mode_scene( 83 );
+            break;
+        case 84:
+            fire_mode_scene( 84 );
+            break;
+        case 85:
+            fire_mode_scene( 85 );
+            break;
         case 81: {
             // A shot request with more pellets than allowed, answered with more still and some bad ones.
             fp3d::ui_request q;
@@ -5138,6 +5283,454 @@ static bool run_pellet_cap_checks()
     std::printf( "  pellets: %-49s %s asked %zu, kept %d, fixed %d\n", "capped and checked both ways",
                  ok ? "PASS" : "FAIL", asked, pellets_kept.load(), pellets_fixed.load() );
     return ok;
+}
+
+// Off-hand guns and fire modes (fp3d/held.h, the item op gun_mode, the target request's SET_MODE, SET_MODE_OTHER
+// and FIRE_OTHER; 2026-12-01): scenes 82 to 84 on the sim thread (fire_mode_scene), 85 puts things back.
+static bool run_fire_mode_checks()
+{
+    int failed = 0;
+    const auto check = [&]( bool ok, const char *what, const std::string &detail ) {
+        std::printf( "  fire modes: %-48s %s %s\n", what, ok ? "PASS" : "FAIL", detail.c_str() );
+        failed += ok ? 0 : 1;
+    };
+    const auto scene = [&]( int number ) {
+        std::optional<fp3d::ui_request> at = fp3d::wait_request( 5000 );
+        if( !at || !at->timed ) {
+            return false;
+        }
+        hand_setup = number;
+        fp3d::queue_action( "no_such_action" );   // dropped: the scene runs before the request asked again
+        at = fp3d::wait_request( 20000, at->id );
+        return at && at->timed;
+    };
+    using snap = std::shared_ptr<const fp3d::snapshot>;
+    const auto gun_of = []( const snap & s, bool off ) {
+        return s ? ( off ? s->player.offhand_gun : s->player.wielded_gun ) : std::optional<fp3d::gun_view>();
+    };
+    const auto rounds = [&]( const snap & s, bool off ) {
+        const std::optional<fp3d::gun_view> g = gun_of( s, off );
+        return g ? g->rounds : -2;
+    };
+    const auto mode_at = []( const std::optional<fp3d::gun_view> &g, const std::string & id ) {
+        if( g ) {
+            for( size_t i = 0; i < g->modes.size(); i++ ) {
+                if( g->modes[i].id == id ) {
+                    return static_cast<int>( i );
+                }
+            }
+        }
+        return -1;
+    };
+    const auto mode_now = [&]( const snap & s, bool off ) {
+        const std::optional<fp3d::gun_view> g = gun_of( s, off );
+        return g && g->mode >= 0 && static_cast<size_t>( g->mode ) < g->modes.size() ? g->modes[g->mode].id :
+               std::string( "-" );
+    };
+    const auto modes_text = [&]( const snap & s, bool off ) {
+        const std::optional<fp3d::gun_view> g = gun_of( s, off );
+        if( !g ) {
+            return std::string( "no gun" );
+        }
+        std::string out;
+        for( const fp3d::gun_mode_view &m : g->modes ) {
+            out += "[" + m.id + " \"" + m.name + "\" " + std::to_string( m.shots ) + " " + std::to_string( m.flags ) +
+                   "] ";
+        }
+        return out + "current " + std::to_string( g->mode ) + ", " + std::to_string( g->rounds ) + " rounds";
+    };
+    const auto has_text = []( const std::string & s, const char *part ) {
+        return s.find( part ) != std::string::npos;
+    };
+
+    // One gun_mode item action at the main loop's request; anything CDDA asks is cancelled (none should come).
+    struct op_result {
+        bool queued = false;
+        bool back = false;
+        int answers = 0;
+        bool done = false;
+        std::string why;
+        int64_t turns = -1;
+        int moves_before = 0;
+        int moves_after = 0;
+        int asked = 0;
+    };
+    uint32_t next_tag = 820;
+    const auto gun_mode_op = [&]( const fp3d::item_ref & gun, const std::string & mode ) {
+        op_result res;
+        const std::optional<fp3d::ui_request> at = fp3d::wait_request( 5000 );
+        if( !at || !at->timed ) {
+            return res;
+        }
+        const snap s0 = fp3d::latest_snapshot();
+        std::vector<fp3d::event> evs;
+        fp3d::drain_events( evs );
+        evs.clear();
+        fp3d::item_action ia;
+        ia.op = fp3d::item_op::gun_mode;
+        ia.item = gun;
+        ia.mode = mode;
+        ia.tag = ++next_tag;
+        res.queued = fp3d::queue_item_action( ia );
+        if( !res.queued ) {
+            return res;
+        }
+        std::optional<fp3d::ui_request> next = fp3d::wait_request( 20000, at->id );
+        for( int k = 0; k < 10 && next && !next->timed; k++ ) {
+            res.asked++;
+            print_request( *next, "unexpected, cancel" );
+            fp3d::ui_answer a;
+            a.id = next->id;
+            a.cancel = true;
+            fp3d::answer( a );
+            next = fp3d::wait_request( 20000, next->id );
+        }
+        res.back = next && next->timed;
+        const snap s1 = fp3d::latest_snapshot();
+        if( res.back && s0 && s1 ) {
+            res.turns = next->turn - at->turn;
+            res.moves_before = s0->player.moves;
+            res.moves_after = s1->player.moves;
+        }
+        fp3d::drain_events( evs );
+        for( const fp3d::event &e : evs ) {
+            if( e.kind == fp3d::event_kind::item_result && e.detail == ia.tag ) {
+                res.answers++;
+                res.done = e.amount == 1;
+                res.why = e.text;
+            }
+        }
+        return res;
+    };
+    const auto shown = []( const op_result & res ) {
+        return std::string( res.queued ? "" : "not queued " ) + ( res.done ? "done" : "not done" ) + " [" + res.why +
+               "] turns " + std::to_string( res.turns ) + ", moves " + std::to_string( res.moves_before ) + " -> " +
+               std::to_string( res.moves_after ) + ", " + std::to_string( res.answers ) + " answers" +
+               ( res.asked > 0 ? ", " + std::to_string( res.asked ) + " other requests" : std::string() );
+    };
+
+    // An action queued at the main loop's request; each target request answered as `pick` says (it starts as a
+    // cancel), anything else cancelled, until the main loop asks again.
+    struct fire_result {
+        bool back = false;
+        snap before;
+        snap after;
+        int64_t turns = -1;
+        std::vector<fp3d::ui_request> targets;
+        std::vector<snap> at_target;      // the snapshot published with each target request
+        int others = 0;
+        std::vector<std::string> messages;
+        int projectiles = 0;
+    };
+    using pick_fn = std::function<void( size_t, const fp3d::ui_request &, fp3d::ui_answer & )>;
+    const auto fire_run = [&]( const char *action, const pick_fn & pick ) {
+        fire_result r;
+        const std::optional<fp3d::ui_request> q = fp3d::wait_request( 5000 );
+        if( !q || !q->timed ) {
+            return r;
+        }
+        r.before = fp3d::latest_snapshot();
+        std::vector<fp3d::event> evs;
+        fp3d::drain_events( evs );
+        evs.clear();
+        fp3d::queue_action( action );
+        std::optional<fp3d::ui_request> c = fp3d::wait_request( 20000, q->id );
+        for( int n = 0; c && !c->timed && n < 20; n++ ) {
+            fp3d::ui_answer a;
+            a.id = c->id;
+            a.cancel = true;
+            if( c->kind == fp3d::request_kind::target ) {
+                r.targets.push_back( *c );
+                r.at_target.push_back( fp3d::latest_snapshot() );
+                pick( r.targets.size() - 1, *c, a );
+            } else {
+                r.others++;
+                print_request( *c, "unexpected, cancel" );
+            }
+            fp3d::answer( a );
+            c = fp3d::wait_request( 20000, c->id );
+        }
+        r.back = c && c->timed;
+        r.after = fp3d::latest_snapshot();
+        if( r.back ) {
+            r.turns = c->turn - q->turn;
+        }
+        fp3d::drain_events( evs );
+        for( const fp3d::event &e : evs ) {
+            if( e.kind == fp3d::event_kind::message ) {
+                r.messages.push_back( e.text );
+            } else if( e.kind == fp3d::event_kind::projectile ) {
+                r.projectiles++;
+            }
+        }
+        return r;
+    };
+    const auto nothing = []( size_t, const fp3d::ui_request &, fp3d::ui_answer & ) {};
+    // Fire (or fire the other gun) at the scene's zombie, 3 squares west.
+    const auto shoot = []( fp3d::ui_answer & a, const fp3d::ui_request & t, const char *action ) {
+        a.cancel = false;
+        a.action = action;
+        a.pos = fp3d::ui_point{ t.origin.x - 3, t.origin.y, t.origin.z };
+    };
+    const auto said = []( const fire_result & r, const char *part ) {
+        return std::any_of( r.messages.begin(), r.messages.end(), [part]( const std::string & m ) {
+            return m.find( part ) != std::string::npos;
+        } );
+    };
+    const auto said_count = []( const fire_result & r, const char *part ) {
+        return std::count_if( r.messages.begin(), r.messages.end(), [part]( const std::string & m ) {
+            return m.find( part ) != std::string::npos;
+        } );
+    };
+    const auto spent_time = []( const fire_result & r ) {
+        return r.back && r.before && r.after && ( r.turns > 0 || r.after->player.moves < r.before->player.moves );
+    };
+    const auto no_time = []( const fire_result & r ) {
+        return r.back && r.before && r.after && r.turns == 0 && r.after->player.moves == r.before->player.moves;
+    };
+    const auto fire_text = [&]( const fire_result & r ) {
+        std::string out = std::to_string( r.targets.size() ) + " target requests (";
+        for( const fp3d::ui_request &t : r.targets ) {
+            out += " hand " + t.hand + " " + t.gun_mode + ", other " + t.other_hand + " " + t.other_gun_mode +
+                   ( has( t.actions, "FIRE_OTHER" ) ? " +FIRE_OTHER" : "" ) + ";";
+        }
+        out += " ), rounds main " + std::to_string( rounds( r.before, false ) ) + " -> " +
+               std::to_string( rounds( r.after, false ) ) + ", off " + std::to_string( rounds( r.before, true ) ) +
+               " -> " + std::to_string( rounds( r.after, true ) ) + ", turns " + std::to_string( r.turns ) +
+               ", moves " + ( r.before ? std::to_string( r.before->player.moves ) : "-" ) + " -> " +
+               ( r.after ? std::to_string( r.after->player.moves ) : "-" ) + ", " +
+               std::to_string( r.projectiles ) + " projectiles" + ( r.back ? "" : ", stuck" );
+        for( const std::string &m : r.messages ) {
+            out += " | " + m;
+        }
+        return out;
+    };
+    const uint32_t t_18c = fp3d::intern_id( fp3d::id_kind::itype, "glock_18c" );
+    const uint32_t t_19 = fp3d::intern_id( fp3d::id_kind::itype, "glock_19" );
+    const uint32_t t_sling = fp3d::intern_id( fp3d::id_kind::itype, "slingshot" );
+
+    const auto checks = [&]() {
+        // The snapshot: both held guns with CDDA's modes for them, ids, names, rounds per pull, the current one.
+        if( !scene( 82 ) || fm_state.load() != 15 ) {
+            check( false, "scene 82: guns in both hands, one carried, a zombie", std::to_string( fm_state.load() ) );
+            return;
+        }
+        const fp3d::item_ref main_gun{ fm_main_uid.load(), t_18c };
+        const fp3d::item_ref off_gun{ fm_off_uid.load(), t_18c };
+        const fp3d::item_ref spare_gun{ fm_spare_uid.load(), t_19 };
+        snap s = fp3d::latest_snapshot();
+        const auto semi_and_auto = [&]( const snap & sn, bool off ) {
+            const std::optional<fp3d::gun_view> g = gun_of( sn, off );
+            const int semi = mode_at( g, "DEFAULT" );
+            const int full = mode_at( g, "AUTO" );
+            return g && g->type == t_18c && g->modes.size() == 2 && semi >= 0 && full >= 0 &&
+                   g->modes[semi].name == "semi-auto" && g->modes[semi].shots == 1 && g->modes[semi].flags == 0 &&
+                   g->modes[full].name == "auto" && g->modes[full].shots == 6 && g->modes[full].flags == 0 &&
+                   g->mode == semi;
+        };
+        check( semi_and_auto( s, false ) && rounds( s, false ) == 10, "snapshot: the wielded gun's modes, the current one",
+               modes_text( s, false ) );
+        check( semi_and_auto( s, true ) && rounds( s, true ) == 8, "snapshot: the off-hand gun as offhand_gun, its modes",
+               modes_text( s, true ) );
+        {
+            std::ostringstream js;
+            if( s ) {
+                fp3d::write_snapshot_json( js, *s, s->player.pos.z, s->player.pos.z );
+            }
+            const std::string json = js.str();
+            const std::string full = "[\"AUTO\",\"auto\",6,0]";
+            size_t fulls = 0;
+            for( size_t at = json.find( full ); at != std::string::npos; at = json.find( full, at + 1 ) ) {
+                fulls++;
+            }
+            const std::string current = "\"mode\":" + std::to_string( mode_at( gun_of( s, true ), "DEFAULT" ) ) + "}";
+            check( has_text( json, ( "\"wielded_gun\":{\"type\":" + std::to_string( t_18c ) ).c_str() ) &&
+                   has_text( json, ( "\"offhand_gun\":{\"type\":" + std::to_string( t_18c ) ).c_str() ) && fulls == 2 &&
+                   has_text( json, "[\"DEFAULT\",\"semi-auto\",1,0]" ) && has_text( json, current.c_str() ),
+                   "JSON: wielded_gun and offhand_gun with their modes", std::to_string( fulls ) + " auto entries" );
+        }
+
+        // The item op gun_mode. Malformed ones never reach the queue (held paused, so one that did would show); the
+        // same take without a mode is well formed.
+        fp3d::set_paused( true );
+        fp3d::item_action bad;
+        bad.op = fp3d::item_op::gun_mode;
+        bad.item = main_gun;
+        const bool no_mode = fp3d::queue_item_action( bad );
+        bad.mode = std::string( fp3d::max_gun_mode_id_bytes + 1, 'A' );
+        const bool too_long = fp3d::queue_item_action( bad );
+        bad.mode = std::string( "AU" ) + '\x01' + "TO";
+        const bool control = fp3d::queue_item_action( bad );
+        bad.mode = std::string( "AUTO" ) + '\x7f';
+        const bool del = fp3d::queue_item_action( bad );
+        fp3d::item_action take;
+        take.op = fp3d::item_op::take;
+        take.item = spare_gun;
+        take.mode = "AUTO";
+        const bool take_mode = fp3d::queue_item_action( take );
+        const size_t none_queued = fp3d::queued_actions();
+        take.mode.clear();
+        const bool take_plain = fp3d::queue_item_action( take );
+        const size_t plain_queued = fp3d::queued_actions();
+        fp3d::clear_actions();
+        fp3d::set_paused( false );
+        check( !no_mode && !too_long && !control && !del && !take_mode && none_queued == 0 && take_plain &&
+               plain_queued == 1, "never queued: no id, 65 bytes, control chars, take with one",
+               std::string( no_mode ? "no id " : "" ) + ( too_long ? "65 bytes " : "" ) + ( control ? "0x01 " : "" ) +
+               ( del ? "0x7f " : "" ) + ( take_mode ? "take " : "" ) + std::to_string( none_queued ) + " queued, plain take " +
+               ( take_plain ? "queued" : "refused" ) );
+        op_result res = gun_mode_op( main_gun, "AUTO" );
+        s = fp3d::latest_snapshot();
+        check( res.back && res.answers == 1 && res.done && res.why.empty() && res.asked == 0 && res.turns == 0 &&
+               res.moves_after == res.moves_before && mode_now( s, false ) == "AUTO" && mode_now( s, true ) == "DEFAULT",
+               "gun_mode: the wielded gun to auto by id, no time", shown( res ) + ", now " + mode_now( s, false ) + "/" +
+               mode_now( s, true ) );
+        res = gun_mode_op( spare_gun, "AUTO" );
+        check( res.back && res.answers == 1 && !res.done && has_text( res.why, "aren't holding that gun" ) &&
+               res.turns == 0, "gun_mode: a carried gun not held is refused", shown( res ) );
+        res = gun_mode_op( main_gun, "BURST" );
+        s = fp3d::latest_snapshot();
+        check( res.back && res.answers == 1 && !res.done && has_text( res.why, "has no such firing mode" ) &&
+               res.turns == 0 && mode_now( s, false ) == "AUTO", "gun_mode: an id the gun lacks, refused, mode kept",
+               shown( res ) + ", now " + mode_now( s, false ) );
+        res = gun_mode_op( main_gun, std::string( fp3d::max_gun_mode_id_bytes, 'M' ) );
+        s = fp3d::latest_snapshot();
+        check( res.queued && res.back && res.answers == 1 && !res.done && has_text( res.why, "has no such firing mode" ) &&
+               mode_now( s, false ) == "AUTO", "gun_mode: a 64-byte id is queued, then refused", shown( res ) );
+        res = gun_mode_op( off_gun, "AUTO" );
+        s = fp3d::latest_snapshot();
+        check( res.back && res.answers == 1 && res.done && res.turns == 0 && mode_now( s, true ) == "AUTO" &&
+               mode_now( s, false ) == "AUTO", "gun_mode: the off-hand gun to auto", shown( res ) + ", now " +
+               mode_now( s, false ) + "/" + mode_now( s, true ) );
+        res = gun_mode_op( main_gun, "DEFAULT" );
+        s = fp3d::latest_snapshot();
+        check( res.back && res.done && mode_now( s, false ) == "DEFAULT" && mode_now( s, true ) == "AUTO",
+               "gun_mode: back to semi-auto, the other gun's kept", shown( res ) + ", now " + mode_now( s, false ) + "/" +
+               mode_now( s, true ) );
+
+        // fp3d_fire_off: the off-hand gun aims and fires as CDDA's fire does for the wielded one.
+        if( !scene( 82 ) || fm_state.load() != 15 ) {
+            check( false, "scene 82 again", std::to_string( fm_state.load() ) );
+            return;
+        }
+        fire_result r = fire_run( "fp3d_fire_off", [&]( size_t k, const fp3d::ui_request & t, fp3d::ui_answer & a ) {
+            if( k == 0 ) {
+                shoot( a, t, "FIRE" );
+            }
+        } );
+        fp3d::ui_request t0 = r.targets.empty() ? fp3d::ui_request() : r.targets[0];
+        check( r.back && t0.mode == "fire" && t0.hand == "off" && t0.weapon_offhand && !t0.weapon_wielded &&
+               t0.gun_mode == "DEFAULT" && has( t0.actions, "SET_MODE" ) && t0.other_hand == "main" &&
+               t0.other_gun_mode == "DEFAULT" && has( t0.actions, "SET_MODE_OTHER" ) && has( t0.actions, "FIRE_OTHER" ),
+               "fp3d_fire_off: the off-hand gun aims", fire_text( r ) );
+        check( rounds( r.before, true ) == 8 && rounds( r.after, true ) == 7 && rounds( r.before, false ) == 10 &&
+               rounds( r.after, false ) == 10 && r.projectiles >= 1 && spent_time( r ),
+               "FIRE: one off-hand round, none wielded, time spent", fire_text( r ) );
+        check( r.targets.size() == 2 && r.targets[1].hand == "off" && r.targets[1].weapon_offhand,
+               "then the off-hand gun aims again", fire_text( r ) );
+
+        // FIRE_OTHER: aiming the wielded gun, the off-hand one fires from that aim.
+        if( !scene( 82 ) || fm_state.load() != 15 ) {
+            check( false, "scene 82 again", std::to_string( fm_state.load() ) );
+            return;
+        }
+        r = fire_run( "fire", [&]( size_t k, const fp3d::ui_request & t, fp3d::ui_answer & a ) {
+            if( k == 0 ) {
+                shoot( a, t, "FIRE_OTHER" );
+            }
+        } );
+        t0 = r.targets.empty() ? fp3d::ui_request() : r.targets[0];
+        check( r.back && t0.hand == "main" && t0.weapon_wielded && !t0.weapon_offhand && t0.other_hand == "off" &&
+               t0.other_gun_mode == "DEFAULT" && has( t0.actions, "FIRE_OTHER" ) && std::isfinite( t0.other_dispersion ) &&
+               t0.other_dispersion > 0.0f && t0.other_dispersion_typical > 0.0f,
+               "fire: FIRE_OTHER offered for the off-hand gun", fire_text( r ) + ", other dispersion " +
+               std::to_string( t0.other_dispersion ) );
+        check( rounds( r.before, true ) == 8 && rounds( r.after, true ) == 7 && rounds( r.before, false ) == 10 &&
+               rounds( r.after, false ) == 10 && r.projectiles >= 1 && spent_time( r ),
+               "FIRE_OTHER: one off-hand round, none wielded", fire_text( r ) );
+        check( r.targets.size() == 2 && r.targets[1].hand == "main" && r.targets[1].weapon_wielded &&
+               has( r.targets[1].actions, "FIRE_OTHER" ), "then the wielded gun aims again", fire_text( r ) );
+
+        // SET_MODE and SET_MODE_OTHER while aiming: a mode id, no menu; an id the gun lacks changes nothing.
+        if( !scene( 82 ) || fm_state.load() != 15 ) {
+            check( false, "scene 82 again", std::to_string( fm_state.load() ) );
+            return;
+        }
+        r = fire_run( "fire", []( size_t k, const fp3d::ui_request &, fp3d::ui_answer & a ) {
+            static const char *const acts[] = { "SET_MODE", "SET_MODE", "SET_MODE_OTHER", "SET_MODE_OTHER" };
+            static const char *const ids[] = { "AUTO", "fp3d_no_mode", "AUTO", "BURST" };
+            if( k < 4 ) {
+                a.cancel = false;
+                a.action = acts[k];
+                a.text = ids[k];
+            }
+        } );
+        const auto asked_mode = [&]( size_t k, bool other ) {
+            return k < r.targets.size() ? ( other ? r.targets[k].other_gun_mode : r.targets[k].gun_mode ) :
+                   std::string( "-" );
+        };
+        const auto snap_at = [&]( size_t k ) {
+            return k < r.at_target.size() ? r.at_target[k] : snap();
+        };
+        std::string modes_seen;
+        for( size_t k = 0; k < r.targets.size(); k++ ) {
+            modes_seen += " " + asked_mode( k, false ) + "/" + asked_mode( k, true );
+        }
+        check( r.back && r.targets.size() == 5 && asked_mode( 0, false ) == "DEFAULT" && asked_mode( 1, false ) == "AUTO" &&
+               mode_now( snap_at( 1 ), false ) == "AUTO", "SET_MODE: the aimed gun's mode by id", modes_seen );
+        check( asked_mode( 2, false ) == "AUTO" && said_count( r, "has no such firing mode" ) == 2,
+               "SET_MODE with an id it lacks: no change", modes_seen );
+        check( asked_mode( 2, true ) == "DEFAULT" && asked_mode( 3, true ) == "AUTO" && asked_mode( 3, false ) == "AUTO" &&
+               mode_now( snap_at( 3 ), true ) == "AUTO", "SET_MODE_OTHER: the off-hand gun's mode by id", modes_seen );
+        check( asked_mode( 4, true ) == "AUTO" && rounds( r.before, false ) == rounds( r.after, false ) &&
+               rounds( r.before, true ) == rounds( r.after, true ) && r.projectiles == 0,
+               "SET_MODE_OTHER with an id it lacks: no change, no shot", modes_seen + ", " + fire_text( r ) );
+
+        // CDDA refuses: a slingshot (FIRE_TWOHAND) can't be fired from the off hand, nor fired with FIRE_OTHER.
+        if( !scene( 83 ) || fm_state.load() != 7 ) {
+            check( false, "scene 83: a slingshot in the off hand", std::to_string( fm_state.load() ) );
+            return;
+        }
+        r = fire_run( "fp3d_fire_off", nothing );
+        const std::optional<fp3d::gun_view> sling = gun_of( r.before, true );
+        check( r.back && r.targets.empty() && sling && sling->type == t_sling &&
+               said( r, "You need two free hands to fire your" ) && no_time( r ),
+               "a slingshot in the off hand: two hands needed", fire_text( r ) );
+        r = fire_run( "fire", nothing );
+        t0 = r.targets.empty() ? fp3d::ui_request() : r.targets[0];
+        // Loaded, so only the one-hand rule keeps it from firing.
+        check( r.back && r.targets.size() == 1 && t0.hand == "main" && t0.other_hand == "off" &&
+               has( t0.actions, "SET_MODE_OTHER" ) && !has( t0.actions, "FIRE_OTHER" ) && fm_sling_held.load() == 1 &&
+               rounds( r.before, true ) == 1,
+               "fire: no FIRE_OTHER for the off-hand slingshot", fire_text( r ) + ", pebbles before loading " +
+               std::to_string( fm_sling_rounds.load() ) + ", after " + std::to_string( fm_sling_held.load() ) );
+
+        // An empty pistol in the off hand: CDDA's message, no aim; FIRE_OTHER not offered, and sent anyway it fires
+        // nothing.
+        if( !scene( 84 ) || fm_state.load() != 7 ) {
+            check( false, "scene 84: an empty pistol in the off hand", std::to_string( fm_state.load() ) );
+            return;
+        }
+        r = fire_run( "fp3d_fire_off", nothing );
+        check( r.back && r.targets.empty() && rounds( r.before, true ) == 0 && said( r, "is empty!" ),
+               "an empty off-hand pistol: CDDA's message, no aim", fire_text( r ) );
+        r = fire_run( "fire", [&]( size_t k, const fp3d::ui_request & t, fp3d::ui_answer & a ) {
+            if( k == 0 ) {
+                shoot( a, t, "FIRE_OTHER" );
+            }
+        } );
+        t0 = r.targets.empty() ? fp3d::ui_request() : r.targets[0];
+        check( r.back && r.targets.size() == 2 && t0.other_hand == "off" && !has( t0.actions, "FIRE_OTHER" ) &&
+               r.targets[1].hand == "main" && rounds( r.before, false ) == 10 && rounds( r.after, false ) == 10 &&
+               r.projectiles == 0, "FIRE_OTHER not offered, sent anyway: no shot", fire_text( r ) );
+    };
+    checks();
+    const bool put_back = scene( 85 );
+    const snap s = fp3d::latest_snapshot();
+    check( put_back && fm_state.load() == 16 && s && !s->player.offhand_gun &&
+           ( !s->player.wielded_gun || s->player.wielded_gun->type != t_18c ),
+           "after: the scenes' guns gone, the weapon from before back", "" );
+    return failed == 0;
 }
 
 // Input validation for names in play (fp3d/chargen.h): scene 33 on the sim thread. Run last on this game.
@@ -13305,7 +13898,9 @@ int main()
     const bool work_ok = cargo_ok && run_vehicle_work_checks();
     const bool map_ok = work_ok && run_overmap_checks();
     const bool notes_ok = map_ok && run_map_note_checks();
-    const bool names_ok = notes_ok && run_fault_id_checks() && run_pellet_cap_checks() && run_name_checks();
+    const bool shots_ok = notes_ok && run_fault_id_checks() && run_pellet_cap_checks();
+    const bool fire_modes_ok = shots_ok && run_fire_mode_checks();
+    const bool names_ok = fire_modes_ok && run_name_checks();
     const bool resume_ok = run_range_resume_checks();
     // While the game thread waits for its next answer (CDDA's log is still open).
     const bool boot_ok = run_boot_progress_checks();
@@ -13375,6 +13970,7 @@ int main()
     std::printf( "vehicle work: %s\n", work_ok ? "ok" : "BAD" );
     std::printf( "map: %s\n", map_ok ? "ok" : "BAD" );
     std::printf( "map notes: %s\n", notes_ok ? "ok" : "BAD" );
+    std::printf( "fire modes: %s\n", fire_modes_ok ? "ok" : "BAD" );
     std::printf( "names: %s\n", names_ok ? "ok" : "BAD" );
     // The real-time turn slot this run settled on (rt_stretch): more than the usual one on a quiet machine means
     // the game's turns got slower.
@@ -13391,6 +13987,6 @@ int main()
            siphon_ok &&
            shoot_ok && items_ok && cooking_ok && cheats_ok && stairs_ok && guns_ok && combat_ok && range_ok &&
            resume_ok && throw_pour_ok && worlds_ok && boot_ok && data_check_ok && random_start_ok && weather_ok && physics_ok && weather_cheat_ok && interrupt_ok && furniture_ok && consume_ok && offhand_ok && lying_ok && character_ok &&
-           peek_ok && number_ok && actions_ok && names_ok && running_ok && gunmods_ok && first_aid_ok && driving_ok && lean_ok && cargo_ok && work_ok ?
+           peek_ok && number_ok && actions_ok && fire_modes_ok && names_ok && running_ok && gunmods_ok && first_aid_ok && driving_ok && lean_ok && cargo_ok && work_ok ?
            EXIT_SUCCESS : EXIT_FAILURE;
 }

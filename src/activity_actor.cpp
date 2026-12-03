@@ -50,6 +50,7 @@
 #include "flexbuffer_json.h"
 #include "fp3d/cooking.h" // FP3D:
 #include "fp3d/gun_faults.h" // FP3D:
+#include "fp3d/held.h" // FP3D:
 #include "fp3d/shot.h" // FP3D:
 #include "game.h"
 #include "game_constants.h"
@@ -325,6 +326,13 @@ aim_activity_actor aim_activity_actor::use_wielded()
     return aim_activity_actor();
 }
 
+aim_activity_actor aim_activity_actor::use_offhand() // FP3D:
+{
+    aim_activity_actor act = aim_activity_actor();
+    act.fp3d_offhand = true;
+    return act;
+}
+
 aim_activity_actor aim_activity_actor::use_bionic( const item &fake_gun )
 {
     aim_activity_actor act = aim_activity_actor();
@@ -342,6 +350,11 @@ aim_activity_actor aim_activity_actor::use_mutation( const item &fake_gun )
 void aim_activity_actor::start( player_activity &act, Character &who )
 {
     item_location weapon = get_weapon();
+    if( !weapon ) { // FP3D: the off-hand gun can be gone (fp3d/held.h)
+        aborted = true;
+        finish( act, who );
+        return;
+    }
     item &it = *weapon.get_item();
 
     if( !check_gun_ability_to_shoot( who, it ) ) {
@@ -409,9 +422,15 @@ void aim_activity_actor::do_turn( player_activity &act, Character &who )
         return;
     }
     avatar &you = get_avatar();
+    const fp3d::aim_hand_scope fp3d_hand( fp3d_offhand ); // FP3D: RAS_time and the RAS ammo choice use this gun
 
     item_location weapon = get_weapon();
-    if( !weapon || !avatar_action::can_fire_weapon( you, here, *weapon ) ) {
+    // FP3D: an off-hand gun fires with one hand (fp3d/held.h)
+    const std::string fp3d_one_hand = weapon && fp3d_offhand ? fp3d::one_hand_fire_refusal( *weapon ) : "";
+    if( !fp3d_one_hand.empty() ) {
+        you.add_msg_if_player( m_info, fp3d_one_hand );
+    }
+    if( !weapon || !fp3d_one_hand.empty() || !avatar_action::can_fire_weapon( you, here, *weapon ) ) {
         aborted = true;
         act.moves_left = 0;
         return;
@@ -470,14 +489,23 @@ void aim_activity_actor::finish( player_activity &act, Character &who )
         if( reload_requested ) {
             // Reload the gun / select different arrows
             // May assign ACT_RELOAD
-            g->reload_wielded( true );
+            if( fp3d_offhand ) { // FP3D: the off-hand gun (fp3d/held.h)
+                fp3d::reload_offhand_gun( weapon );
+            } else {
+                g->reload_wielded( true );
+            }
         }
         restore_view();
         return;
     }
 
-    gun_mode gun = weapon->gun_current_mode();
-    who.fire_gun( here, fin_trajectory.back(), gun.qty, *gun, reload_loc );
+    if( fp3d_fire_other ) { // FP3D: FIRE_OTHER fires the other held gun; the aim goes on with this one
+        fp3d::fire_other_gun( who, here, fin_trajectory.back(), fp3d_offhand );
+    } else {
+        const fp3d::aim_hand_scope fp3d_hand( fp3d_offhand ); // FP3D: RAS_time and the shot plan use this gun
+        gun_mode gun = weapon->gun_current_mode();
+        who.fire_gun( here, fin_trajectory.back(), gun.qty, *gun, reload_loc );
+    }
 
     if( !get_option<bool>( "AIM_AFTER_FIRING" ) ||
         weapon.get_item()->has_fault_of_type( gun_mechanical_simple ) ) {
@@ -490,6 +518,10 @@ void aim_activity_actor::finish( player_activity &act, Character &who )
     aim_actor.abort_if_no_targets = true;
     aim_actor.fake_weapon = this->fake_weapon;
     aim_actor.initial_view_offset = this->initial_view_offset;
+    aim_actor.fp3d_offhand = this->fp3d_offhand; // FP3D: the same hand aims on
+    if( fp3d_fire_other ) {
+        aim_actor.reload_loc = this->reload_loc; // FP3D: this gun's RELOAD_AND_SHOOT ammo wasn't used
+    }
 
     // if invalid target or it's dead - reset it so a new one is acquired
     shared_ptr_fast<Creature> last_target = who.last_target.lock();
@@ -523,6 +555,8 @@ void aim_activity_actor::serialize( JsonOut &jsout ) const
     jsout.member( "reload_requested", reload_requested );
     jsout.member( "abort_if_no_targets", abort_if_no_targets );
     jsout.member( "should_unload_RAS", should_unload_RAS );
+    jsout.member( "fp3d_offhand", fp3d_offhand ); // FP3D:
+    jsout.member( "fp3d_fire_other", fp3d_fire_other ); // FP3D:
 
     jsout.end_object();
 }
@@ -546,6 +580,8 @@ std::unique_ptr<activity_actor> aim_activity_actor::deserialize( JsonValue &jsin
     data.read( "reload_requested", actor.reload_requested );
     data.read( "abort_if_no_targets", actor.abort_if_no_targets );
     data.read( "should_unload_RAS", actor.should_unload_RAS );
+    data.read( "fp3d_offhand", actor.fp3d_offhand ); // FP3D:
+    data.read( "fp3d_fire_other", actor.fp3d_fire_other ); // FP3D:
 
     return actor.clone();
 }
@@ -555,6 +591,8 @@ item_location aim_activity_actor::get_weapon()
     if( fake_weapon.has_value() ) {
         // TODO: check if the player lost relevant bionic/mutation
         return item_location( get_player_character(), &fake_weapon.value() );
+    } else if( fp3d_offhand ) {
+        return fp3d::offhand_gun( get_avatar() ); // FP3D: the off-hand gun (fp3d/held.h)
     } else {
         // Check for lost gun (e.g. yanked by zombie technician)
         // TODO: check that this is the same gun that was used to start aiming

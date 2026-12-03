@@ -162,6 +162,34 @@ std::vector<std::string> gun_fault_ids( const item &gun )
     return out;
 }
 
+std::vector<gun_mode_view> gun_modes( const item &gun, int16_t &current )
+{
+    std::vector<gun_mode_view> out;
+    current = -1;
+    if( !gun.is_gun() || gun.is_gunmod() ) {
+        return out;
+    }
+    const gun_mode_id now = gun.gun_get_mode_id();
+    for( const std::pair<const gun_mode_id, gun_mode> &m : gun.gun_all_modes() ) {
+        if( out.size() >= max_gun_modes ) {
+            break;
+        }
+        if( m.first.str().size() > max_gun_mode_id_bytes ) {
+            continue;   // no such id in CDDA's data: the op couldn't name it
+        }
+        if( m.first == now ) {
+            current = static_cast<int16_t>( out.size() );
+        }
+        gun_mode_view v;
+        v.id = m.first.str();
+        v.name = client_text( m.second.tname(), max_gun_mode_name_columns, max_gun_mode_name_columns * 4 );
+        v.shots = std::clamp( m.second.qty, 0, 100000 );
+        v.flags = m.second.melee() ? gun_mode_melee : 0;
+        out.push_back( std::move( v ) );
+    }
+    return out;
+}
+
 std::string strip_color_tags( const std::string &s )
 {
     static const std::string open = "<color_";
@@ -867,6 +895,33 @@ player_vehicle_view capture_player_vehicle( const avatar &u, const vehicle &veh,
     return out;
 }
 
+// A gun held in a hand, as gun_view lists it: what every held gun shows (mods and slots come after the item list,
+// which gives them handles).
+gun_view held_gun_view( const item &gun )
+{
+    gun_view g;
+    g.type = intern_id( id_kind::itype, gun.typeId().str() );
+    if( !gun.has_flag( flag_NON_FOULING ) ) {
+        g.dirt = gun_dirt( gun );
+    }
+    if( !gun.ammo_types().empty() ) {
+        g.rounds = std::clamp( gun.ammo_remaining(), 0, 100000 );
+    }
+    // Every fault it has, not only the type's potential ones (a save or a mod can add others).
+    g.faults = gun_fault_ids( gun );
+    // item::gun_noise's own test: a mod that takes noise off (loudness_modifier < 0) or scales it down
+    // (loudness_multiplier < 1). gunmods() lists built-in mods too (an integral suppressor, hk_mp5sd).
+    for( const item *mod : gun.gunmods() ) {
+        if( mod != nullptr && mod->type->gunmod &&
+            ( mod->type->gunmod->loudness < 0 || mod->type->gunmod->loudness_multiplier < 1.0f ) ) {
+            g.suppressed = true;
+            break;
+        }
+    }
+    g.modes = gun_modes( gun, g.mode );
+    return g;
+}
+
 void capture_player( avatar &u, player_view &pv, std::unordered_set<uint64_t> &seen )
 {
     pv.uid = 1;
@@ -917,26 +972,10 @@ void capture_player( avatar &u, player_view &pv, std::unordered_set<uint64_t> &s
     }
     pv.wielded = wielded_index( u );
     if( const item_location w = u.get_wielded_item(); w && w->is_gun() ) {
-        gun_view g;
-        g.type = pv.wielded;
-        if( !w->has_flag( flag_NON_FOULING ) ) {
-            g.dirt = gun_dirt( *w );
-        }
-        if( !w->ammo_types().empty() ) {
-            g.rounds = std::clamp( w->ammo_remaining(), 0, 100000 );
-        }
-        // Every fault it has, not only the type's potential ones (a save or a mod can add others).
-        g.faults = gun_fault_ids( *w );
-        // item::gun_noise's own test: a mod that takes noise off (loudness_modifier < 0) or scales it down
-        // (loudness_multiplier < 1). gunmods() lists built-in mods too (an integral suppressor, hk_mp5sd).
-        for( const item *mod : w->gunmods() ) {
-            if( mod != nullptr && mod->type->gunmod &&
-                ( mod->type->gunmod->loudness < 0 || mod->type->gunmod->loudness_multiplier < 1.0f ) ) {
-                g.suppressed = true;
-                break;
-            }
-        }
-        pv.wielded_gun = std::move( g );
+        pv.wielded_gun = held_gun_view( *w );
+    }
+    if( const item_location off = offhand_item( u ); off && off->is_gun() ) {
+        pv.offhand_gun = held_gun_view( *off );
     }
     for( const effect &e : u.get_effects() ) {
         if( pv.effects.size() >= max_player_effects ) {
@@ -1015,10 +1054,9 @@ void capture_player( avatar &u, player_view &pv, std::unordered_set<uint64_t> &s
         list_carried( worn, 0, -1, carried_worn, 0, offhand, seen, pv.items, pv.item_states, pv.item_amounts );
     }
     // After the list above, which gives carried items their handles.
-    if( item_location gun = u.get_wielded_item(); gun && pv.wielded_gun ) {
-        gun_view &g = *pv.wielded_gun;
-        // Gun mods by hand: what it has, the slots it has now, and which carried mods would go on.
-        for( item *mod : gun->gunmods() ) {
+    // What a held gun has: its mods and the slots it has now (the item list above gave them handles).
+    const auto add_mods = [&seen]( gun_view & g, item & gun ) {
+        for( item *mod : gun.gunmods() ) {
             if( g.mods.size() >= max_gun_mods ) {
                 break;
             }
@@ -1032,7 +1070,7 @@ void capture_player( avatar &u, player_view &pv, std::unordered_set<uint64_t> &s
             mv.flags = mod->is_irremovable() ? gun_mod_irremovable : 0;
             g.mods.push_back( std::move( mv ) );
         }
-        for( const std::pair<const gunmod_location, int> &slot : gun->get_mod_locations() ) {
+        for( const std::pair<const gunmod_location, int> &slot : gun.get_mod_locations() ) {
             if( g.slots.size() >= max_gun_slots ) {
                 break;
             }
@@ -1042,10 +1080,18 @@ void capture_player( avatar &u, player_view &pv, std::unordered_set<uint64_t> &s
                 continue;
             }
             sv.slots = static_cast<uint8_t>( std::min( slot.second, max_mod_slots ) );
-            sv.free = static_cast<uint8_t>( std::clamp( gun->get_free_mod_locations( slot.first ), 0,
+            sv.free = static_cast<uint8_t>( std::clamp( gun.get_free_mod_locations( slot.first ), 0,
                                             static_cast<int>( sv.slots ) ) );
             g.slots.push_back( std::move( sv ) );
         }
+    };
+    if( item_location off = offhand_item( u ); off && pv.offhand_gun ) {
+        add_mods( *pv.offhand_gun, *off );
+    }
+    if( item_location gun = u.get_wielded_item(); gun && pv.wielded_gun ) {
+        gun_view &g = *pv.wielded_gun;
+        // Gun mods by hand: what it has, the slots it has now, and which carried mods would go on.
+        add_mods( g, *gun );
         for( const item_location &loc : u.all_items_loc() ) {
             if( g.fits.size() >= max_gun_fits ) {
                 break;
@@ -1786,6 +1832,76 @@ static std::shared_ptr<const submap_view::written_text> written_submap( const su
 
 // write_snapshot_json's work. `keys` adds "submap_keys"; with `base` the JSON is a delta against that snapshot
 // (the rules are with write_client_snapshot_json in snapshot.h). `info`, when given, gets the counts.
+// A held gun's object (player.wielded_gun, player.offhand_gun).
+
+static void write_gun( JsonOut &jo, const char *name, const gun_view &g )
+{
+    jo.member( name );
+    jo.start_object();
+    jo.member( "type", static_cast<int64_t>( g.type ) );
+    if( g.dirt >= 0 ) {
+        jo.member( "dirt", static_cast<int>( g.dirt ) );
+    }
+    if( g.rounds >= 0 ) {
+        jo.member( "rounds", g.rounds );
+    }
+    jo.member( "faults" );
+    jo.start_array();
+    for( const std::string &f : g.faults ) {
+        jo.write( f );
+    }
+    jo.end_array();
+    if( g.suppressed ) {
+        jo.member( "suppressed", true );
+    }
+    jo.member( "mods" );
+    jo.start_array();
+    for( const gun_mod_view &m : g.mods ) {
+        jo.start_array();
+        jo.write( m.uid );
+        jo.write( static_cast<int64_t>( m.type ) );
+        jo.write( m.location );
+        jo.write( static_cast<int>( m.flags ) );
+        jo.end_array();
+    }
+    jo.end_array();
+    jo.member( "slots" );
+    jo.start_array();
+    for( const gun_slot_view &sl : g.slots ) {
+        jo.start_array();
+        jo.write( sl.location );
+        jo.write( static_cast<int>( sl.slots ) );
+        jo.write( static_cast<int>( sl.free ) );
+        jo.end_array();
+    }
+    jo.end_array();
+    jo.member( "fits" );
+    jo.start_array();
+    for( const gun_fit_view &f : g.fits ) {
+        jo.start_array();
+        jo.write( f.uid );
+        jo.write( f.ok ? 1 : 0 );
+        jo.write( static_cast<int>( f.chance ) );
+        jo.write( static_cast<int>( f.risk ) );
+        jo.write( f.reason );
+        jo.end_array();
+    }
+    jo.end_array();
+    jo.member( "modes" );
+    jo.start_array();
+    for( const gun_mode_view &m : g.modes ) {
+        jo.start_array();
+        jo.write( m.id );
+        jo.write( m.name );
+        jo.write( static_cast<int64_t>( m.shots ) );
+        jo.write( static_cast<int>( m.flags ) );
+        jo.end_array();
+    }
+    jo.end_array();
+    jo.member( "mode", static_cast<int>( g.mode ) );
+    jo.end_object();
+}
+
 static void write_snapshot( std::ostream &out, const snapshot &s, int z_min, int z_max, bool reuse_submap_text,
                             bool keys, const snapshot *base, client_snapshot_info *info )
 {
@@ -1894,59 +2010,10 @@ static void write_snapshot( std::ostream &out, const snapshot &s, int z_min, int
     }
     jo.member( "wielded", static_cast<int64_t>( pv.wielded ) );
     if( pv.wielded_gun ) {
-        const gun_view &g = *pv.wielded_gun;
-        jo.member( "wielded_gun" );
-        jo.start_object();
-        jo.member( "type", static_cast<int64_t>( g.type ) );
-        if( g.dirt >= 0 ) {
-            jo.member( "dirt", static_cast<int>( g.dirt ) );
-        }
-        if( g.rounds >= 0 ) {
-            jo.member( "rounds", g.rounds );
-        }
-        jo.member( "faults" );
-        jo.start_array();
-        for( const std::string &f : g.faults ) {
-            jo.write( f );
-        }
-        jo.end_array();
-        if( g.suppressed ) {
-            jo.member( "suppressed", true );
-        }
-        jo.member( "mods" );
-        jo.start_array();
-        for( const gun_mod_view &m : g.mods ) {
-            jo.start_array();
-            jo.write( m.uid );
-            jo.write( static_cast<int64_t>( m.type ) );
-            jo.write( m.location );
-            jo.write( static_cast<int>( m.flags ) );
-            jo.end_array();
-        }
-        jo.end_array();
-        jo.member( "slots" );
-        jo.start_array();
-        for( const gun_slot_view &sl : g.slots ) {
-            jo.start_array();
-            jo.write( sl.location );
-            jo.write( static_cast<int>( sl.slots ) );
-            jo.write( static_cast<int>( sl.free ) );
-            jo.end_array();
-        }
-        jo.end_array();
-        jo.member( "fits" );
-        jo.start_array();
-        for( const gun_fit_view &f : g.fits ) {
-            jo.start_array();
-            jo.write( f.uid );
-            jo.write( f.ok ? 1 : 0 );
-            jo.write( static_cast<int>( f.chance ) );
-            jo.write( static_cast<int>( f.risk ) );
-            jo.write( f.reason );
-            jo.end_array();
-        }
-        jo.end_array();
-        jo.end_object();
+        write_gun( jo, "wielded_gun", *pv.wielded_gun );
+    }
+    if( pv.offhand_gun ) {
+        write_gun( jo, "offhand_gun", *pv.offhand_gun );
     }
     jo.member( "mood" );
     jo.start_object();

@@ -80,6 +80,13 @@ struct ui_request {
     float dispersion = 0.0f;             // target (fire): max error after aiming in the current mode; shot: max, arcmin
     float dispersion_typical = 0.0f;     // target (fire): the average error, arcmin (0 = not sent)
     bool weapon_wielded = false;         // target (fire): the gun aimed is the avatar's wielded item
+    bool weapon_offhand = false;         // target (fire): the gun aimed is the one held in the off hand
+    std::string hand;                    // target (fire): which held gun aims, "main" or "off" ("" neither)
+    std::string gun_mode;                // target (fire): the aimed held gun's current mode id ("" not a held gun)
+    std::string other_hand;              // target (fire): the other hand holds a gun too: "main" or "off" ("" no)
+    std::string other_gun_mode;          // target (fire): that gun's current mode id
+    float other_dispersion = 0.0f;       // target (fire): with FIRE_OTHER, that gun's max error fired now, arcmin
+    float other_dispersion_typical = 0.0f;   // target (fire): its average error, arcmin
 };
 
 // Pellets a shot request names and a shot answer may carry, at most.
@@ -279,10 +286,15 @@ size_t queued_actions();
 // extinguish: CDDA's "Extinguish fire" of a fireplace: the fire in the fire furniture on `pos` (the avatar's square or
 // one next to it) is beaten out; needs something that bashes, carried or lying near. `item` stays empty (uid 0,
 // type 0). A fire anywhere else isn't put out by hand.
+// gun_mode: the gun `item`, wielded or held in the off hand, fires in its mode `mode` from now on (CDDA's mode id,
+// as the snapshot's gun_view::modes lists it), as CDDA's fire mode switch does: no menu, no time. Refused with a
+// message for a gun the avatar doesn't hold or an id it has no mode for. pos, hand and container aren't used.
 enum class item_op : uint8_t {
     take, put, drop, unload, reload, clear, throw_, pour, place, spot, hold, consume, cook, light, extinguish,
-    mod_add, mod_remove
+    mod_add, mod_remove, gun_mode
 };
+constexpr size_t max_gun_modes = 16;     // a gun's fire modes listed (snapshot.h gun_view::modes)
+constexpr size_t max_gun_mode_id_bytes = 64;   // a mode id the snapshot lists and gun_mode / SET_MODE take
 // take, unload: where the item (take) or what comes out (unload) goes: the inventory (CDDA drops what doesn't
 // fit), wielded, the off hand.
 enum class item_hand : uint8_t { pack, main, off };
@@ -335,6 +347,8 @@ struct item_action {
     // quality VISE 3 lying on the avatar's square or one next to it (FP3D rule, item_hands.h vise_odds: better
     // odds). The action checks it when it runs and is refused when it isn't one or isn't there.
     item_ref vise;
+    // gun_mode only ("" for every other op): the mode's id, 1 .. max_gun_mode_id_bytes of printable ASCII.
+    std::string mode;
     // drop only (false for every other op), optional: the item goes into the vehicle's cargo space on `pos` (the
     // snapshot's vehicles[].cargo) instead of onto the ground there, by CDDA's own fit rule. Never with a spot, a
     // pose or a shelf: an item in a cargo space has no place on a square. take needs no such word: it finds the

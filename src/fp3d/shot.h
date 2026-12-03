@@ -5,8 +5,8 @@
 // Client-flown shots (contracts/ui_requests.md). The 3D client flies the bullet (drop, drag, time of flight)
 // against the creature figures; CDDA's dispersion roll still decides whether each projectile can hit, and the
 // client's outcome can only lower it:
-// - A FIRE answer with `shot` sets a plan for the avatar's next trigger pull with its wielded gun at the aimed
-//   square. Without `fly`, its outcome (where the bullet stopped, the creature and part hit, the quality) applies
+// - A FIRE (or FIRE_OTHER) answer with `shot` sets a plan for the avatar's next trigger pull with the held gun it
+//   fires (wielded, or in the off hand: fp3d/held.h) at the aimed square. Without `fly`, its outcome (where the bullet stopped, the creature and part hit, the quality) applies
 //   to the first projectile only, on the game turn it was set.
 // - With `fly`, each projectile of that trigger pull sends one `shot` request with the error CDDA rolled for it;
 //   the client flies that bullet and answers where it went. A cancel, or an answer that fails the checks, leaves
@@ -74,7 +74,7 @@ bool has_shot_plan();
 // about first.
 void set_shot_targets( shot_plan &p, const Creature *cursor, const std::vector<tripoint_bub_ms> &squares );
 
-// Character::fire_gun. While it lives in the avatar's fire_gun with the plan's gun (wielded, firing itself, not
+// Character::fire_gun. While it lives in the avatar's fire_gun with the plan's gun (held, firing itself, not
 // an attached gunmod) at the plan's square, the avatar's projectiles use the plan. When the avatar's fire_gun
 // ends, the plan is cleared; other shooters leave it alone.
 class firing_scope

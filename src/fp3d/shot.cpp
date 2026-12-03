@@ -14,6 +14,7 @@
 #include "creature_tracker.h"
 #include "dispersion.h"
 #include "fp3d/bridge.h"
+#include "fp3d/held.h"
 #include "fp3d/points.h"
 #include "fp3d/snapshot.h"
 #include "game.h"
@@ -263,10 +264,11 @@ firing_scope::firing_scope( const Character &shooter, const item &gun, const map
         return;
     }
     avatar_ = true;
-    const item_location wielded = shooter.get_wielded_item();
-    // the plan's gun at the plan's square, being the wielded gun firing itself (not an attached gunmod)
-    firing = plan && plan->gun == &gun && plan->target == here.get_abs( target ) && wielded &&
-             wielded.get_item() == &gun && gun.gun_current_mode().target == &gun;
+    // the plan's gun at the plan's square, being the held gun that fires (the wielded one, or the off-hand one in
+    // its aim_hand_scope: held.h) firing itself, not an attached gunmod
+    const item_location held = aimed_gun( shooter );
+    firing = plan && plan->gun == &gun && plan->target == here.get_abs( target ) && held &&
+             held.get_item() == &gun && gun.gun_current_mode().target == &gun;
     first_used = false;
     asks_this_pull = 0;
 }

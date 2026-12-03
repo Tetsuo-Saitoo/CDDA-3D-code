@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cmath>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <random>
@@ -28,6 +29,7 @@
 #include "fp3d/snapshot.h"
 #include "field_type.h"
 #include "game_constants.h"
+#include "gun_mode.h"
 #include "iexamine.h"
 #include "input_context.h"
 #include "item.h"
@@ -1500,6 +1502,36 @@ item_location named_wielded_gun( avatar &u, const item_ref &r )
     return gun && gun->is_gun() && matches( *gun, r ) ? gun : item_location();
 }
 
+// gun_mode: the gun the action names, held in either hand (wielded or the off hand's).
+item_location named_held_gun( avatar &u, const item_ref &r )
+{
+    for( item_location gun : { u.get_wielded_item(), offhand_item( u ) } ) {
+        if( gun && gun->is_gun() && !gun->is_gunmod() && matches( *gun, r ) ) {
+            return gun;
+        }
+    }
+    return item_location();
+}
+
+// gun_mode: the held gun `a.item` fires in its mode `a.mode` from now on, in the order the snapshot lists them
+// (snapshot.h gun_modes): CDDA's fire mode switch (item::gun_set_mode), no menu, no time.
+bool set_gun_mode( avatar &u, const item_action &a )
+{
+    item_location gun = named_held_gun( u, a.item );
+    if( !gun ) {
+        return refuse( u, _( "You aren't holding that gun." ) );
+    }
+    const std::map<gun_mode_id, gun_mode> modes = gun->gun_all_modes();
+    const auto it = std::find_if( modes.begin(), modes.end(), [&a]( const auto & m ) {
+        return m.first.str() == a.mode;
+    } );
+    if( it == modes.end() || !gun->gun_set_mode( it->first ) ) {
+        return refuse( u, string_format( _( "Your %s has no such firing mode." ), gun->tname() ) );
+    }
+    action_done_free = true;
+    return false;
+}
+
 // A mod job that isn't finished (running, or set aside in the backlog) finds its mod by its place among the
 // gun's mods: nothing may change those meanwhile. CDDA's two mod activities can't be resumed, so this is a guard
 // more than a case that comes up.
@@ -2344,6 +2376,8 @@ bool run_one_item_action( avatar &u, const std::optional<item_action> &a )
             return mod_add( u, *a );
         case item_op::mod_remove:
             return mod_remove( u, *a );
+        case item_op::gun_mode:
+            return set_gun_mode( u, *a );
     }
     return false;
 }

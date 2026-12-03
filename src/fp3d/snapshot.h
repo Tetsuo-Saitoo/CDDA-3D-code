@@ -306,6 +306,18 @@ struct gun_fit_view {
     std::string reason;                           // CDDA's text when it doesn't fit; "" when it does
 };
 
+// A gun's fire modes (2026-12-01): CDDA's modes for it, in its order (item::gun_all_modes: its own, an
+// underbarrel's, a mod's), and which one is current. The item op gun_mode picks one by its index here (at most
+// max_gun_modes of them, bridge.h).
+constexpr size_t max_gun_mode_name_columns = 32;
+constexpr uint8_t gun_mode_melee = 1;             // CDDA's MELEE mode: a reach attack, not a shot
+struct gun_mode_view {
+    std::string id;                               // CDDA's gun_mode_id (a gunmod's has its location first, a space)
+    std::string name;                             // CDDA's mode name, plain text, up to max_gun_mode_name_columns
+    int32_t shots = 0;                            // CDDA's qty: rounds one trigger pull fires (melee: its reach)
+    uint8_t flags = 0;                            // gun_mode_melee
+};
+
 struct gun_view {
     uint32_t type = 0;                   // itype index
     int16_t dirt = -1;                   // CDDA's fouling 0..10000; -1 for a NON_FOULING gun
@@ -314,8 +326,12 @@ struct gun_view {
     bool suppressed = false;             // a gunmod (built-in too) lowers its report, as item::gun_noise counts it
     std::vector<gun_mod_view> mods;      // cap max_gun_mods, CDDA's order (item::gunmods)
     std::vector<gun_slot_view> slots;    // cap max_gun_slots
-    std::vector<gun_fit_view> fits;      // cap max_gun_fits
+    std::vector<gun_fit_view> fits;      // cap max_gun_fits; the wielded gun's only (mods go on by hand there)
+    std::vector<gun_mode_view> modes;    // cap max_gun_modes
+    int16_t mode = -1;                   // index of the current mode in `modes`; -1 = not among them
 };
+// The fire modes of `gun` as gun_view::modes lists them, and the index of its current one (-1 = none of them).
+std::vector<gun_mode_view> gun_modes( const item &gun, int16_t &current );
 
 // An effect on the player, for the HUD: what CDDA's @ screen lists (effects with no display name are left out).
 constexpr size_t max_player_effects = 64;
@@ -444,6 +460,7 @@ struct player_view {
     std::vector<item_state_view> item_states;     // of those, then of items lying in reach; cap max_item_states
     std::vector<item_amount_view> item_amounts;   // the same items, every one; cap max_item_amounts
     std::optional<gun_view> wielded_gun;          // when the wielded item is a gun
+    std::optional<gun_view> offhand_gun;          // when the off-hand item (fp3d/held.h) is a gun; no fits
     std::vector<effect_view> effects;             // cap max_player_effects
     mood_view mood;
     std::optional<activity_view> activity;        // while an activity runs

@@ -76,6 +76,10 @@ class aim_activity_actor : public activity_actor
          * from popping up on the following turn(s).
          */
         std::vector<weak_ptr_fast<Creature>> acceptable_losses; // NOLINT(cata-serialize)
+        // FP3D: aims the gun held in the off hand (fp3d/held.h), not the wielded one
+        bool fp3d_offhand = false;
+        // FP3D: the shot goes to the other held gun, from this aim (the target request's FIRE_OTHER)
+        bool fp3d_fire_other = false;
 
         aim_activity_actor();
 
@@ -87,6 +91,9 @@ class aim_activity_actor : public activity_actor
 
         /** Aiming fake gun provided by a mutation */
         static aim_activity_actor use_mutation( const item &fake_gun );
+
+        /** FP3D: aiming the gun held in the off hand (fp3d/held.h) */
+        static aim_activity_actor use_offhand();
 
         const activity_id &get_type() const override {
             static const activity_id ACT_AIM( "ACT_AIM" );

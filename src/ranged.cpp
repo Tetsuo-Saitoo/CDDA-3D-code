@@ -18,6 +18,7 @@
 #include "fp3d/bridge.h" // FP3D:
 #include "fp3d/events.h" // FP3D:
 #include "fp3d/gun_faults.h" // FP3D:
+#include "fp3d/held.h" // FP3D:
 #include "fp3d/shot.h" // FP3D:
 #include "fp3d/points.h" // FP3D:
 #include "avatar.h"
@@ -271,6 +272,8 @@ class target_ui
         target_handler::trajectory run();
         // FP3D: one `target` request in place of reading a key; may move the cursor; "" = ask again
         std::string fp3d_ask();
+        // FP3D: SET_MODE picked this entry of the aimed gun's modes: action_switch_mode takes it, no menu (-1 none)
+        int fp3d_set_mode = -1;
         // FP3D: the aim modes init_window_and_input() sets up; headless, its resize callback never runs
         void fp3d_init_aim();
 
@@ -1016,7 +1019,7 @@ int Character::fire_gun( const tripoint_bub_ms &target, int shots )
 int Character::fire_gun( map &here, const tripoint_bub_ms &target, int shots, item &gun,
                          item_location ammo )
 {
-    // FP3D: the client's shot plan covers the avatar's one trigger pull with its wielded gun
+    // FP3D: the client's shot plan covers the avatar's one trigger pull with a held gun (fp3d/held.h)
     const fp3d::firing_scope fp3d_firing( *this, gun, here, target );
     if( !gun.is_gun() ) {
         debugmsg( "%s tried to fire non-gun (%s).", get_name(), gun.tname() );
@@ -2332,7 +2335,7 @@ int RAS_time( const Character &p, const item_location &loc )
     int time = 0;
     if( loc ) {
         // At low stamina levels, firing starts getting slow.
-        const item_location gun = p.get_wielded_item();
+        const item_location gun = fp3d::aimed_gun( p ); // FP3D: the off-hand gun while it aims (fp3d/held.h)
         int sta_percent = ( 100 * p.get_stamina() ) / p.get_stamina_max();
         time += ( sta_percent < 25 ) ? ( ( 25 - sta_percent ) * 2 ) : 0;
         item::reload_option opt = item::reload_option( &p, gun, loc );
@@ -2844,7 +2847,9 @@ target_handler::trajectory target_ui::run()
         }
 
         // If an aiming mode is selected, use "*_SHOT" instead of "FIRE"
-        if( mode == TargetMode::Fire && action == "FIRE" && aim_mode->has_threshold ) {
+        // FP3D: not for FIRE_OTHER, which fires the other held gun at once (fp3d_ask)
+        if( mode == TargetMode::Fire && action == "FIRE" && aim_mode->has_threshold &&
+            !( activity != nullptr && activity->fp3d_fire_other ) ) {
             action = aim_mode->action;
         }
 
@@ -3030,9 +3035,44 @@ std::string target_ui::fp3d_ask()
     // CDDA's aim panel does (fire_gun rolls total_gun_dispersion with the recoil reached).
     const bool gun_fire = mode == TargetMode::Fire && relevant != nullptr && relevant->is_gun();
     const item_location wielded = you->get_wielded_item();
-    // the wielded gun firing itself in its current mode, not an attached gunmod
-    req.weapon_wielded = gun_fire && wielded && wielded.get_item() == relevant &&
-                         relevant->gun_current_mode().target == relevant;
+    // Which held gun aims (fp3d/held.h): the wielded one, or the off-hand one (fp3d_fire_off).
+    const bool aim_off = gun_fire && activity != nullptr && activity->fp3d_offhand;
+    const item_location held = aim_off ? fp3d::offhand_gun( *you ) : wielded;
+    const bool aims_held = gun_fire && held && held.get_item() == relevant;
+    if( aims_held ) {
+        req.hand = aim_off ? "off" : "main";
+    }
+    // the held gun firing itself in its current mode, not an attached gunmod
+    const bool fires_itself = aims_held && relevant->gun_current_mode().target == relevant;
+    req.weapon_wielded = fires_itself && !aim_off;
+    req.weapon_offhand = fires_itself && aim_off;
+    // Fire modes without CDDA's menu: SET_MODE (the answer's `text`, a mode id) for the aimed gun, SET_MODE_OTHER
+    // for the gun in the other hand.
+    if( aims_held ) {
+        req.gun_mode = relevant->gun_get_mode_id().str();
+        req.actions.emplace_back( "SET_MODE" );
+    }
+    item_location other_held = aims_held ? ( aim_off ? wielded : fp3d::offhand_gun( *you ) ) : item_location();
+    if( other_held && ( !other_held->is_gun() || other_held->is_gunmod() ) ) {
+        other_held = item_location();
+    }
+    if( other_held ) {
+        req.other_hand = aim_off ? "main" : "off";
+        req.other_gun_mode = other_held->gun_get_mode_id().str();
+        req.actions.emplace_back( "SET_MODE_OTHER" );
+    }
+    // FIRE_OTHER: the gun in the other hand fires from this aim, at once, when CDDA would let it fire now.
+    const item *other = other_held ? fp3d::fire_other_candidate( *you, here, aim_off, src, dst ) : nullptr;
+    if( other != nullptr ) {
+        req.actions.emplace_back( "FIRE_OTHER" );
+        const item &og = *other->gun_current_mode().target;
+        const itype *oammo = og.has_ammo() ? og.ammo_data() : nullptr;
+        const int ospread = oammo != nullptr && oammo->ammo ? static_cast<int>( oammo->ammo->shot_spread *
+                            og.gun_shot_spread_multiplier() ) : 0;
+        const dispersion_sources od = you->total_gun_dispersion( og, you->recoil + you->recoil_vehicle(), ospread );
+        req.other_dispersion = static_cast<float>( od.max() );
+        req.other_dispersion_typical = static_cast<float>( od.avg() );
+    }
     if( gun_fire ) {
         const item *gun = relevant->gun_current_mode().target;
         gun = gun != nullptr ? gun : relevant;
@@ -3047,6 +3087,9 @@ std::string target_ui::fp3d_ask()
     }
     const fp3d::ui_answer a = fp3d::ask( req );
     fp3d::clear_shot_plan();
+    if( activity != nullptr ) {
+        activity->fp3d_fire_other = false;
+    }
     if( a.cancel ) {
         return "QUIT";
     }
@@ -3059,12 +3102,53 @@ std::string target_ui::fp3d_ask()
     if( std::find( req.actions.begin(), req.actions.end(), a.action ) == req.actions.end() ) {
         return "";
     }
-    // The client's shot counts for the avatar's wielded gun when the answer fires it (FIRE or an aim-and-shoot).
-    const bool fires = a.action == "FIRE" || std::any_of( aim_types.begin(), aim_types.end(),
+    // SET_MODE / SET_MODE_OTHER: a mode id the gun has (anything else changes nothing); CDDA's mode switch, no time.
+    // The aimed gun's goes through action_switch_mode (range, ammo, a reach mode leaves aiming, as in CDDA).
+    const auto mode_index = []( const item & gun, const std::string & id ) {
+        int i = 0;
+        for( const std::pair<const gun_mode_id, gun_mode> &m : gun.gun_all_modes() ) {
+            if( m.first.str() == id ) {
+                return i;
+            }
+            i++;
+        }
+        return -1;
+    };
+    if( a.action == "SET_MODE" ) {
+        fp3d_set_mode = mode_index( *relevant, a.text );
+        if( fp3d_set_mode < 0 ) {
+            you->add_msg_if_player( m_info, _( "Your %s has no such firing mode." ), relevant->tname() );
+            return "";
+        }
+        return "SWITCH_MODE";
+    }
+    if( a.action == "SET_MODE_OTHER" ) {
+        if( mode_index( *other_held, a.text ) < 0 ) {
+            you->add_msg_if_player( m_info, _( "Your %s has no such firing mode." ), other_held->tname() );
+        } else {
+            other_held->gun_set_mode( gun_mode_id( a.text ) );
+        }
+        return "";
+    }
+    // FIRE_OTHER: the other gun must still reach the square the answer moved the cursor to.
+    const item *other_fires = nullptr;
+    if( a.action == "FIRE_OTHER" ) {
+        other_fires = fp3d::fire_other_candidate( *you, here, aim_off, src, dst );
+        if( other_fires == nullptr ) {
+            return "";
+        }
+        activity->fp3d_fire_other = true;
+    }
+    // The client's shot counts for the held gun the answer fires (FIRE, an aim-and-shoot, FIRE_OTHER) when that gun
+    // fires itself.
+    const bool fires = a.action == "FIRE" || other_fires != nullptr || std::any_of( aim_types.begin(),
+                       aim_types.end(),
     [&a]( const aim_type & t ) {
         return t.has_threshold && t.action == a.action;
     } );
-    if( a.shot && req.weapon_wielded && fires ) {
+    const item *plan_gun = other_fires != nullptr ? ( other_fires->gun_current_mode().target == other_fires ?
+                           other_fires : nullptr ) : ( fires_itself ? relevant : nullptr );
+    if( a.shot && plan_gun != nullptr && fires ) {
         fp3d::shot_plan p;
         p.end = fp3d::to_abs_ms( a.shot->end );
         p.hit_uid = a.shot->hit_uid;
@@ -3072,13 +3156,13 @@ std::string target_ui::fp3d_ask()
         p.quality = a.shot->quality;
         p.turn = calendar::turn;
         p.fly = a.shot->fly;
-        p.gun = relevant;
+        p.gun = plan_gun;
         p.target = here.get_abs( dst );
-        p.range = range;
+        p.range = other_fires != nullptr ? other_fires->gun_range( you ) : range;
         fp3d::set_shot_targets( p, dst_critter, targets );   // after the answer moved the cursor
         fp3d::set_shot_plan( p );
     }
-    return a.action;
+    return other_fires != nullptr ? "FIRE" : a.action;
 }
 
 void target_ui::fp3d_init_aim()
@@ -3816,7 +3900,12 @@ bool target_ui::action_switch_mode()
         }
     }
 
-    menu.query();
+    if( fp3d_set_mode >= 0 ) { // FP3D: the client's SET_MODE picked the mode (fp3d_ask)
+        menu.ret = firing_modes_range.first + fp3d_set_mode;
+        fp3d_set_mode = -1;
+    } else {
+        menu.query();
+    }
     bool refresh = false;
     if( menu.ret >= firing_modes_range.first && menu.ret < firing_modes_range.second ) {
         // gun mode select
@@ -3880,7 +3969,7 @@ bool target_ui::action_switch_ammo()
             range = turret->range();
         }
     } else if( mode == TargetMode::Fire && relevant->has_flag( flag_RELOAD_AND_SHOOT ) ) {
-        item_location gun = you->get_wielded_item();
+        item_location gun = fp3d::aimed_gun( *you ); // FP3D: the off-hand gun while it aims (fp3d/held.h)
         item::reload_option opt = you->select_ammo( gun );
         if( opt ) {
             activity->reload_loc = opt.ammo;
