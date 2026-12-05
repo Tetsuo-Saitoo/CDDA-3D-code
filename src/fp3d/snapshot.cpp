@@ -974,7 +974,7 @@ void capture_player( avatar &u, player_view &pv, std::unordered_set<uint64_t> &s
     if( const item_location w = u.get_wielded_item(); w && w->is_gun() ) {
         pv.wielded_gun = held_gun_view( *w );
     }
-    if( const item_location off = offhand_item( u ); off && off->is_gun() ) {
+    if( const item_location off = offhand_gun( u ) ) {   // a gun, not a lone gunmod (fp3d/held.h)
         pv.offhand_gun = held_gun_view( *off );
     }
     for( const effect &e : u.get_effects() ) {
@@ -1085,7 +1085,7 @@ void capture_player( avatar &u, player_view &pv, std::unordered_set<uint64_t> &s
             g.slots.push_back( std::move( sv ) );
         }
     };
-    if( item_location off = offhand_item( u ); off && pv.offhand_gun ) {
+    if( item_location off = offhand_gun( u ); off && pv.offhand_gun ) {
         add_mods( *pv.offhand_gun, *off );
     }
     if( item_location gun = u.get_wielded_item(); gun && pv.wielded_gun ) {

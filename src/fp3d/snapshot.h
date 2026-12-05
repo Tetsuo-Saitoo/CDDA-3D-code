@@ -307,8 +307,8 @@ struct gun_fit_view {
 };
 
 // A gun's fire modes (2026-12-01): CDDA's modes for it, in its order (item::gun_all_modes: its own, an
-// underbarrel's, a mod's), and which one is current. The item op gun_mode picks one by its index here (at most
-// max_gun_modes of them, bridge.h).
+// underbarrel's, a mod's), and which one is current. The item op gun_mode and the aim's SET_MODE pick one by its
+// id (at most max_gun_modes of them, ids up to max_gun_mode_id_bytes, bridge.h).
 constexpr size_t max_gun_mode_name_columns = 32;
 constexpr uint8_t gun_mode_melee = 1;             // CDDA's MELEE mode: a reach attack, not a shot
 struct gun_mode_view {

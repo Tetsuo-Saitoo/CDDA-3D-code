@@ -3133,7 +3133,7 @@ std::string target_ui::fp3d_ask()
     // FIRE_OTHER: the other gun must still reach the square the answer moved the cursor to.
     const item *other_fires = nullptr;
     if( a.action == "FIRE_OTHER" ) {
-        other_fires = fp3d::fire_other_candidate( *you, here, aim_off, src, dst );
+        other_fires = activity != nullptr ? fp3d::fire_other_candidate( *you, here, aim_off, src, dst ) : nullptr;
         if( other_fires == nullptr ) {
             return "";
         }
