@@ -674,7 +674,8 @@ void add_item_state( const item &it, uint64_t uid, std::vector<item_state_view> 
     if( it.is_gun() && !it.has_flag( flag_NON_FOULING ) ) {
         st.dirt = gun_dirt( it );
     }
-    if( st.temp != 0 || st.rot >= 0 || st.fill >= 0 || st.dirt >= 0 ) {
+    st.active = it.active && !it.has_temperature() && !it.has_flag( flag_WET );
+    if( st.temp != 0 || st.rot >= 0 || st.fill >= 0 || st.dirt >= 0 || st.active ) {
         out.push_back( st );
     }
 }
@@ -976,6 +977,17 @@ void capture_player( avatar &u, player_view &pv, std::unordered_set<uint64_t> &s
     }
     if( const item_location off = offhand_gun( u ) ) {   // a gun, not a lone gunmod (fp3d/held.h)
         pv.offhand_gun = held_gun_view( *off );
+    }
+    const item_location hands[] = { u.get_wielded_item(), offhand_item( u ) };
+    for( uint8_t hand = 0; hand < 2; hand++ ) {
+        const int luminance = hands[hand] ? hands[hand]->getlight_emit() : 0;
+        if( luminance > 0 ) {
+            held_light_view l;
+            l.hand = hand;
+            l.luminance = std::min( luminance, max_held_luminance );
+            l.flame = hands[hand]->has_flag( flag_FIRE ) || hands[hand]->has_flag( flag_FLAMING );
+            pv.held_lights.push_back( l );
+        }
     }
     for( const effect &e : u.get_effects() ) {
         if( pv.effects.size() >= max_player_effects ) {
@@ -2015,6 +2027,16 @@ static void write_snapshot( std::ostream &out, const snapshot &s, int z_min, int
     if( pv.offhand_gun ) {
         write_gun( jo, "offhand_gun", *pv.offhand_gun );
     }
+    jo.member( "held_lights" );
+    jo.start_array();
+    for( const held_light_view &l : pv.held_lights ) {
+        jo.start_array();
+        jo.write( static_cast<int>( l.hand ) );
+        jo.write( static_cast<int64_t>( l.luminance ) );
+        jo.write( l.flame ? 1 : 0 );
+        jo.end_array();
+    }
+    jo.end_array();
     jo.member( "mood" );
     jo.start_object();
     jo.member( "level", static_cast<int>( pv.mood.level ) );
@@ -2086,6 +2108,7 @@ static void write_snapshot( std::ostream &out, const snapshot &s, int z_min, int
         jo.write( st.see_through ? 1 : 0 );
         jo.write( static_cast<int>( st.fill_ml ) );
         jo.write( static_cast<int>( st.dirt ) );
+        jo.write( st.active ? 1 : 0 );
         jo.end_array();
     }
     jo.end_array();

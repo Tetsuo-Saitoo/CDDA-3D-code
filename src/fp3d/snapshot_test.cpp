@@ -1326,7 +1326,7 @@ int main()
             std::ostringstream st_json;
             fp3d::write_snapshot_json( st_json, *live, u.posz(), u.posz() );
             const std::string sj = st_json.str();
-            const std::string meat_entry = m ? "[" + std::to_string( m->uid ) + ",3,1500,-1,0,0,-1,-1]" : "?";
+            const std::string meat_entry = m ? "[" + std::to_string( m->uid ) + ",3,1500,-1,0,0,-1,-1,0]" : "?";
             check( sj.find( "\"item_states\":[[" ) != std::string::npos && sj.find( meat_entry ) != std::string::npos,
                    "item states in the JSON", meat_entry );
             // Exact numbers (player.item_amounts): every carried item in the order of `items`, then the lying ones;

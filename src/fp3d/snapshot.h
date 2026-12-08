@@ -97,6 +97,9 @@ struct item_state_view {
     int32_t fill_ml = -1;                         // the volume inside, ml; -1 = no such pocket
     int16_t dirt = -1;                            // a gun's fouling 0..10000 (as gun_view::dirt); -1 = not a gun, or
     // one that doesn't foul
+    bool active = false;                          // (2026-12-07) CDDA's item::active, for what is on: a lamp or radio
+    // switched on, a lit flare, torch or cigarette, an armed timer. Not food (active to keep its temperature), a
+    // corpse (active when it will revive, which CDDA doesn't show) or a drying wet item (WET)
 };
 
 // Exact numbers for the item lists (G2). One entry for every carried item, in the order of `items`, then for every
@@ -306,6 +309,15 @@ struct gun_fit_view {
     std::string reason;                           // CDDA's text when it doesn't fit; "" when it does
 };
 
+// Light from what the hands hold (2026-12-07), for the client's beams and flames only: CDDA's lightmap still decides
+// light and sight. One entry per hand whose item gives light, the main hand first.
+constexpr int32_t max_held_luminance = 10000;
+struct held_light_view {
+    uint8_t hand = 0;            // 0 the main hand (the wielded item), 1 the off hand (fp3d/held.h)
+    int32_t luminance = 0;       // item::getlight_emit (charges and CHARGEDIM count), 1 .. max_held_luminance
+    bool flame = false;          // CDDA's FIRE or FLAMING flag: a flame (torch, flare, oil lantern), not a lamp
+};
+
 // A gun's fire modes (2026-12-01): CDDA's modes for it, in its order (item::gun_all_modes: its own, an
 // underbarrel's, a mod's), and which one is current. The item op gun_mode and the aim's SET_MODE pick one by its
 // id (at most max_gun_modes of them, ids up to max_gun_mode_id_bytes, bridge.h).
@@ -461,6 +473,7 @@ struct player_view {
     std::vector<item_amount_view> item_amounts;   // the same items, every one; cap max_item_amounts
     std::optional<gun_view> wielded_gun;          // when the wielded item is a gun
     std::optional<gun_view> offhand_gun;          // when the off-hand item (fp3d/held.h) is a gun; no fits
+    std::vector<held_light_view> held_lights;     // at most one per hand
     std::vector<effect_view> effects;             // cap max_player_effects
     mood_view mood;
     std::optional<activity_view> activity;        // while an activity runs

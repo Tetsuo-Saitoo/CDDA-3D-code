@@ -1159,6 +1159,68 @@ void fire_mode_scene( int scene )
     fm_state = state;
 }
 
+// Light from the held items (snapshot held_lights, run_held_light_checks). 86: a lit flare with its nitrate wielded,
+// a lit flashlight with a charged battery in the off hand, both on (active) as lighting them makes them, and an apple
+// carried (active by CDDA to keep its temperature). 87: a lit torch wielded, a flashlight with no battery held (dead,
+// not on). 88 (fire_mode_scene 85): what they made gone, the weapon from before back. hl_state: 1 wielded, 2 held,
+// 4 the apple carried and active. hl_main_lum / hl_off_lum: CDDA's own getlight_emit of each hand's item.
+std::atomic<int> hl_state{ 0 };
+std::atomic<int> hl_main_lum{ -1 };
+std::atomic<int> hl_off_lum{ -1 };
+void held_light_scene( int scene )
+{
+    avatar &u = get_avatar();
+    u.remove_items_with( []( const item & it ) {
+        return it.has_var( fm_var );
+    } );
+    if( !fm_saved ) {
+        const item_location w = u.get_wielded_item();
+        fm_saved_weapon = w ? std::optional<item>( *w ) : std::nullopt;
+        fm_saved = true;
+    }
+    const auto made = []( const char *type ) {
+        item it = item( itype_id( type ) );
+        it.set_var( fm_var, 1 );
+        return it;
+    };
+    // Carried, never wielded or dropped: with no room left, a backpack for the scene's things.
+    const auto carry = [&u, &made]( const item & it ) {
+        item_location at = u.i_add( it, true, nullptr, nullptr, false, false, true );
+        if( !at ) {
+            u.wear_item( made( "backpack" ), false );
+            at = u.i_add( it, true, nullptr, nullptr, false, false, true );
+        }
+        return at;
+    };
+    int state = 0;
+    item main = made( scene == 86 ? "handflare_lit" : "torch_lit" );
+    if( scene == 86 ) {
+        main.ammo_set( itype_id( "flare_nitrate" ) );
+    }
+    main.activate();
+    u.set_wielded_item( main );
+    const item_location w = u.get_wielded_item();
+    state |= w ? 1 : 0;
+    hl_main_lum = w ? w->getlight_emit() : -1;
+    item lamp = made( "flashlight_on" );
+    if( scene == 86 ) {
+        item cell = made( "medium_battery_cell" );
+        cell.ammo_set( itype_id( "battery" ) );
+        lamp.put_in( cell, pocket_type::MAGAZINE_WELL );
+        lamp.activate();
+    }
+    hl_off_lum = -1;
+    if( item_location held = carry( lamp ) ) {
+        state |= fp3d::hold_carried( u, held ).empty() ? 2 : 0;
+        hl_off_lum = held->getlight_emit();
+    }
+    if( scene == 86 ) {
+        const item_location apple = carry( made( "apple" ) );
+        state |= apple && apple->active ? 4 : 0;
+    }
+    hl_state = state;
+}
+
 void observe()
 {
     observe_calls++;
@@ -2845,6 +2907,15 @@ void observe()
             fire_mode_scene( 84 );
             break;
         case 85:
+            fire_mode_scene( 85 );
+            break;
+        case 86:
+            held_light_scene( 86 );
+            break;
+        case 87:
+            held_light_scene( 87 );
+            break;
+        case 88:
             fire_mode_scene( 85 );
             break;
         case 81: {
@@ -5287,6 +5358,128 @@ static bool run_pellet_cap_checks()
 
 // Off-hand guns and fire modes (fp3d/held.h, the item op gun_mode, the target request's SET_MODE, SET_MODE_OTHER
 // and FIRE_OTHER; 2026-12-01): scenes 82 to 84 on the sim thread (fire_mode_scene), 85 puts things back.
+// Light from the held items (snapshot.h held_light_view), scenes 86 to 88: each hand's light as CDDA's lightmap
+// counts it (its getlight_emit), a flame marked, a dead lamp left out, the JSON rows. Also item_states' `active`: the
+// lit flare, lamp and torch on, an apple (active in CDDA for its temperature) and the dead lamp not.
+static bool run_held_light_checks()
+{
+    int failed = 0;
+    const auto check = [&]( bool ok, const char *what, const std::string &detail ) {
+        std::printf( "  held lights: %-47s %s %s\n", what, ok ? "PASS" : "FAIL", detail.c_str() );
+        failed += ok ? 0 : 1;
+    };
+    const auto scene = [&]( int number ) {
+        std::optional<fp3d::ui_request> at = fp3d::wait_request( 5000 );
+        if( !at || !at->timed ) {
+            return false;
+        }
+        hand_setup = number;
+        fp3d::queue_action( "no_such_action" );   // dropped: the scene runs before the request asked again
+        at = fp3d::wait_request( 20000, at->id );
+        return at && at->timed;
+    };
+    // The snapshot's lights as text, and its JSON's held_lights member (up to the array's end).
+    const auto lights_of = []( const std::shared_ptr<const fp3d::snapshot> &s, std::string & json ) {
+        std::string text;
+        std::ostringstream js;
+        if( s ) {
+            for( const fp3d::held_light_view &l : s->player.held_lights ) {
+                text += "[" + std::to_string( l.hand ) + "," + std::to_string( l.luminance ) + "," +
+                        std::to_string( l.flame ? 1 : 0 ) + "]";
+            }
+            fp3d::write_snapshot_json( js, *s, s->player.pos.z, s->player.pos.z );
+        }
+        const std::string all = js.str();
+        const size_t at = all.find( "\"held_lights\":" );
+        const size_t end = at == std::string::npos ? at : all.find( "]]", at );
+        const size_t empty = at == std::string::npos ? at : all.find( "[]", at );
+        const size_t stop = empty == at + 14 ? empty + 2 : end == std::string::npos ? all.size() : end + 2;
+        json = at == std::string::npos ? std::string( "none" ) : all.substr( at, stop - at );
+        return text;
+    };
+    // The handle of the carried item with these carried_view flags (or, with flags 0, of this type), and whether
+    // item_states marks it active (-1 no row).
+    const uint32_t t_apple = fp3d::intern_id( fp3d::id_kind::itype, "apple" );
+    const auto carried = [&]( const std::shared_ptr<const fp3d::snapshot> &s, uint8_t flags, uint32_t type ) {
+        if( s ) {
+            for( const fp3d::carried_view &c : s->player.items ) {
+                if( flags != 0 ? ( c.flags & flags ) != 0 : c.type == type ) {
+                    return c.uid;
+                }
+            }
+        }
+        return uint64_t{ 0 };
+    };
+    const auto active_of = []( const std::shared_ptr<const fp3d::snapshot> &s, uint64_t uid ) {
+        if( s && uid != 0 ) {
+            for( const fp3d::item_state_view &st : s->player.item_states ) {
+                if( st.uid == uid ) {
+                    return st.active ? 1 : 0;
+                }
+            }
+        }
+        return -1;
+    };
+    std::string json;
+    const bool lit = scene( 86 );
+    std::shared_ptr<const fp3d::snapshot> s = fp3d::latest_snapshot();
+    std::string text = lights_of( s, json );
+    const std::vector<fp3d::held_light_view> none;
+    const std::vector<fp3d::held_light_view> *l = s ? &s->player.held_lights : &none;
+    const int main_lum = hl_main_lum.load();
+    const int off_lum = hl_off_lum.load();
+    const std::string lums = " state " + std::to_string( hl_state.load() ) + ", CDDA " + std::to_string( main_lum ) +
+                             " / " + std::to_string( off_lum );
+    {
+        const uint64_t flare = carried( s, 2, 0 );
+        const uint64_t lamp = carried( s, 4, 0 );
+        const uint64_t apple = carried( s, 0, t_apple );
+        const int a_flare = active_of( s, flare );
+        const int a_lamp = active_of( s, lamp );
+        const int a_apple = active_of( s, apple );
+        check( lit && ( hl_state.load() & 4 ) != 0 && a_flare == 1 && a_lamp == 1 && apple != 0 && a_apple == 0,
+               "item_states active: lit ones on, an apple not",
+               std::to_string( a_flare ) + " " + std::to_string( a_lamp ) + " " + std::to_string( a_apple ) );
+        std::ostringstream js;
+        if( s ) {
+            fp3d::write_snapshot_json( js, *s, s->player.pos.z, s->player.pos.z );
+        }
+        const std::string all = js.str();
+        const size_t at = all.find( "[" + std::to_string( flare ) + ",", all.find( "\"item_states\":" ) );
+        const size_t end = at == std::string::npos ? at : all.find( ']', at );
+        const std::string got = end == std::string::npos ? std::string( "none" ) : all.substr( at, end + 1 - at );
+        check( std::count( got.begin(), got.end(), ',' ) == 8 && got.size() > 3 &&
+               got.compare( got.size() - 3, 3, ",1]" ) == 0, "item_states JSON row: 9 columns, active last", got );
+    }
+    check( lit && hl_state.load() == 7 && main_lum > 0 && off_lum > 0 && l->size() == 2 &&
+           ( *l )[0].hand == 0 && ( *l )[0].luminance == main_lum && ( *l )[0].flame &&
+           ( *l )[1].hand == 1 && ( *l )[1].luminance == off_lum && !( *l )[1].flame,
+           "a lit flare wielded (flame), a lit flashlight off-hand", text + lums );
+    const std::string rows = "\"held_lights\":[[0," + std::to_string( main_lum ) + ",1],[1," +
+                             std::to_string( off_lum ) + ",0]]";
+    check( json == rows, "the JSON rows [hand, luminance, flame]", json );
+    const bool dark = scene( 87 );
+    s = fp3d::latest_snapshot();
+    text = lights_of( s, json );
+    l = s ? &s->player.held_lights : &none;
+    const int torch_lum = hl_main_lum.load();
+    const int dead_lum = hl_off_lum.load();
+    const std::string lums2 = " state " + std::to_string( hl_state.load() ) + ", CDDA " + std::to_string( torch_lum ) +
+                              " / " + std::to_string( dead_lum );
+    check( dark && active_of( s, carried( s, 2, 0 ) ) == 1 && active_of( s, carried( s, 4, 0 ) ) != 1,
+           "item_states active: a lit torch on, a dead lamp not",
+           std::to_string( active_of( s, carried( s, 2, 0 ) ) ) + " " +
+           std::to_string( active_of( s, carried( s, 4, 0 ) ) ) );
+    // The torch gives what CDDA says it does (its getlight_emit), a row only when that is above 0; the dead lamp none.
+    const bool torch_ok = torch_lum > 0 ? l->size() == 1 && ( *l )[0].hand == 0 && ( *l )[0].luminance == torch_lum &&
+                          ( *l )[0].flame && json == "\"held_lights\":[[0," + std::to_string( torch_lum ) + ",1]]" :
+                          torch_lum == 0 && l->empty() && json == "\"held_lights\":[]";
+    check( dark && hl_state.load() == 3 && dead_lum == 0 && torch_ok,
+           "a lit torch as CDDA lights it, a dead lamp off-hand: none", text + " " + json + lums2 );
+    check( scene( 88 ) && fm_state.load() == 16, "put back", std::to_string( fm_state.load() ) );
+    return failed == 0;
+}
+
 static bool run_fire_mode_checks()
 {
     int failed = 0;
@@ -13900,7 +14093,8 @@ int main()
     const bool notes_ok = map_ok && run_map_note_checks();
     const bool shots_ok = notes_ok && run_fault_id_checks() && run_pellet_cap_checks();
     const bool fire_modes_ok = shots_ok && run_fire_mode_checks();
-    const bool names_ok = fire_modes_ok && run_name_checks();
+    const bool lights_ok = fire_modes_ok && run_held_light_checks();
+    const bool names_ok = lights_ok && run_name_checks();
     const bool resume_ok = run_range_resume_checks();
     // While the game thread waits for its next answer (CDDA's log is still open).
     const bool boot_ok = run_boot_progress_checks();
@@ -13971,6 +14165,7 @@ int main()
     std::printf( "map: %s\n", map_ok ? "ok" : "BAD" );
     std::printf( "map notes: %s\n", notes_ok ? "ok" : "BAD" );
     std::printf( "fire modes: %s\n", fire_modes_ok ? "ok" : "BAD" );
+    std::printf( "held lights: %s\n", lights_ok ? "ok" : "BAD" );
     std::printf( "names: %s\n", names_ok ? "ok" : "BAD" );
     // The real-time turn slot this run settled on (rt_stretch): more than the usual one on a quiet machine means
     // the game's turns got slower.
@@ -13987,6 +14182,6 @@ int main()
            siphon_ok &&
            shoot_ok && items_ok && cooking_ok && cheats_ok && stairs_ok && guns_ok && combat_ok && range_ok &&
            resume_ok && throw_pour_ok && worlds_ok && boot_ok && data_check_ok && random_start_ok && weather_ok && physics_ok && weather_cheat_ok && interrupt_ok && furniture_ok && consume_ok && offhand_ok && lying_ok && character_ok &&
-           peek_ok && number_ok && actions_ok && fire_modes_ok && names_ok && running_ok && gunmods_ok && first_aid_ok && driving_ok && lean_ok && cargo_ok && work_ok ?
+           peek_ok && number_ok && actions_ok && fire_modes_ok && lights_ok && names_ok && running_ok && gunmods_ok && first_aid_ok && driving_ok && lean_ok && cargo_ok && work_ok ?
            EXIT_SUCCESS : EXIT_FAILURE;
 }
