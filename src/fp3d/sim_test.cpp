@@ -5614,6 +5614,7 @@ static bool run_fire_mode_checks()
         int others = 0;
         std::vector<std::string> messages;
         int projectiles = 0;
+        std::vector<int> hands;           // each projectile event's `amount`: the gun's hand (shot_hand_scope)
     };
     using pick_fn = std::function<void( size_t, const fp3d::ui_request &, fp3d::ui_answer & )>;
     const auto fire_run = [&]( const char *action, const pick_fn & pick ) {
@@ -5654,9 +5655,17 @@ static bool run_fire_mode_checks()
                 r.messages.push_back( e.text );
             } else if( e.kind == fp3d::event_kind::projectile ) {
                 r.projectiles++;
+                r.hands.push_back( e.amount );
             }
         }
         return r;
+    };
+    // One round of the gun in `hand` (1 wielded, 2 off hand): the projectile events name it on the first only.
+    const auto marked = []( const fire_result & r, int hand ) {
+        return !r.hands.empty() && r.hands[0] == hand &&
+               std::count_if( r.hands.begin(), r.hands.end(), []( int h ) {
+                   return h != 0;
+               } ) == 1;
     };
     const auto nothing = []( size_t, const fp3d::ui_request &, fp3d::ui_answer & ) {};
     // Fire (or fire the other gun) at the scene's zombie, 3 squares west.
@@ -5692,7 +5701,10 @@ static bool run_fire_mode_checks()
                " -> " + std::to_string( rounds( r.after, true ) ) + ", turns " + std::to_string( r.turns ) +
                ", moves " + ( r.before ? std::to_string( r.before->player.moves ) : "-" ) + " -> " +
                ( r.after ? std::to_string( r.after->player.moves ) : "-" ) + ", " +
-               std::to_string( r.projectiles ) + " projectiles" + ( r.back ? "" : ", stuck" );
+               std::to_string( r.projectiles ) + " projectiles" + ( r.back ? "" : ", stuck" ) + ", hands";
+        for( int h : r.hands ) {
+            out += " " + std::to_string( h );
+        }
         for( const std::string &m : r.messages ) {
             out += " | " + m;
         }
@@ -5819,6 +5831,7 @@ static bool run_fire_mode_checks()
         check( rounds( r.before, true ) == 8 && rounds( r.after, true ) == 7 && rounds( r.before, false ) == 10 &&
                rounds( r.after, false ) == 10 && r.projectiles >= 1 && spent_time( r ),
                "FIRE: one off-hand round, none wielded, time spent", fire_text( r ) );
+        check( marked( r, 2 ), "FIRE: its projectile event names the off hand's gun", fire_text( r ) );
         check( r.targets.size() == 2 && r.targets[1].hand == "off" && r.targets[1].weapon_offhand,
                "then the off-hand gun aims again", fire_text( r ) );
 
@@ -5841,8 +5854,34 @@ static bool run_fire_mode_checks()
         check( rounds( r.before, true ) == 8 && rounds( r.after, true ) == 7 && rounds( r.before, false ) == 10 &&
                rounds( r.after, false ) == 10 && r.projectiles >= 1 && spent_time( r ),
                "FIRE_OTHER: one off-hand round, none wielded", fire_text( r ) );
+        check( marked( r, 2 ), "FIRE_OTHER: its projectile event names the off hand's gun", fire_text( r ) );
         check( r.targets.size() == 2 && r.targets[1].hand == "main" && r.targets[1].weapon_wielded &&
                has( r.targets[1].actions, "FIRE_OTHER" ), "then the wielded gun aims again", fire_text( r ) );
+
+        // The wielded gun's round names the main hand: its own FIRE, and FIRE_OTHER from the off-hand gun's aim.
+        if( !scene( 82 ) || fm_state.load() != 15 ) {
+            check( false, "scene 82 again", std::to_string( fm_state.load() ) );
+            return;
+        }
+        r = fire_run( "fire", [&]( size_t k, const fp3d::ui_request & t, fp3d::ui_answer & a ) {
+            if( k == 0 ) {
+                shoot( a, t, "FIRE" );
+            }
+        } );
+        check( rounds( r.before, false ) == 10 && rounds( r.after, false ) == 9 && rounds( r.after, true ) == 8 &&
+               marked( r, 1 ), "FIRE: a wielded round, its projectile event names the main hand's gun", fire_text( r ) );
+        if( !scene( 82 ) || fm_state.load() != 15 ) {
+            check( false, "scene 82 again", std::to_string( fm_state.load() ) );
+            return;
+        }
+        r = fire_run( "fp3d_fire_off", [&]( size_t k, const fp3d::ui_request & t, fp3d::ui_answer & a ) {
+            if( k == 0 ) {
+                shoot( a, t, "FIRE_OTHER" );
+            }
+        } );
+        check( rounds( r.before, false ) == 10 && rounds( r.after, false ) == 9 && rounds( r.after, true ) == 8 &&
+               marked( r, 1 ), "FIRE_OTHER from the off hand's aim: the wielded gun's round, named the main hand's",
+               fire_text( r ) );
 
         // SET_MODE and SET_MODE_OTHER while aiming: a mode id, no menu; an id the gun lacks changes nothing.
         if( !scene( 82 ) || fm_state.load() != 15 ) {

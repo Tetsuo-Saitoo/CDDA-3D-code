@@ -40,7 +40,8 @@ struct event {
     uint64_t uid = 0;              // actor: attacker, shooter, damaged / dying / busy creature (0 none)
     uint64_t other = 0;            // attack target, creature a projectile hit (0 none)
     ui_point pos;                  // sound source, attack target, explosion centre, death place (absolute)
-    int32_t amount = 0;            // sound volume, damage dealt, explosion radius, attack technique family
+    int32_t amount = 0;            // sound volume, damage dealt, explosion radius, attack technique family, the
+                                   // avatar's gun hand of a projectile (shot_hand_scope)
     int32_t heard = 0;             // sound: volume at the player's ears
     uint32_t type = 0;             // session table index, see contracts/events.md
     uint32_t detail = 0;           // sound category, message type, body part index, attack hit (1) / miss (0)
@@ -93,6 +94,20 @@ class shot_ammo_scope
         shot_ammo_scope &operator=( const shot_ammo_scope & ) = delete;
     private:
         std::string prev;
+};
+// Which of the avatar's held guns fires the round in progress (Character::fire_gun, one scope per round): 1 the
+// wielded one, 2 the off-hand one (a gunmod on either counts as that gun), 0 anything else. The round's first
+// projectile event takes it as `amount` (later pellets get 0), so a client kicks the gun that fired. The previous
+// value comes back when the scope ends, so a round with no projectile (a misfire, a jam) leaves nothing behind.
+class shot_hand_scope
+{
+    public:
+        explicit shot_hand_scope( int hand );
+        ~shot_hand_scope();
+        shot_hand_scope( const shot_hand_scope & ) = delete;
+        shot_hand_scope &operator=( const shot_hand_scope & ) = delete;
+    private:
+        int prev;
 };
 // `path` from the shooter's square; the projectile got as far as `end`.
 void on_projectile( const map &here, const Creature *shooter, const std::vector<tripoint_bub_ms> &path,

@@ -1004,6 +1004,34 @@ void npc::pretend_fire( npc *source, int shots, item &gun )
     }
 }
 
+// FP3D: which of the avatar's held guns `gun` is, or a gunmod installed on it (an underbarrel mode fires the mod):
+// 1 the wielded one, 2 the off-hand one (fp3d::offhand_gun), 0 anything else (NPCs, turrets, other items).
+static int fp3d_gun_hand( Character &who, const item &gun )
+{
+    avatar *const u = who.as_avatar();
+    if( u == nullptr ) {
+        return 0;
+    }
+    const auto holds = [&gun]( const item_location & held ) {
+        if( !held ) {
+            return false;
+        }
+        if( held.get_item() == &gun ) {
+            return true;
+        }
+        for( const item *mod : held->gunmods() ) {
+            if( mod == &gun ) {
+                return true;
+            }
+        }
+        return false;
+    };
+    if( holds( u->get_wielded_item() ) ) {
+        return 1;
+    }
+    return holds( fp3d::offhand_gun( *u ) ) ? 2 : 0;
+}
+
 int Character::fire_gun( const tripoint_bub_ms &target, int shots )
 {
     map &here = get_map();
@@ -1021,6 +1049,7 @@ int Character::fire_gun( map &here, const tripoint_bub_ms &target, int shots, it
 {
     // FP3D: the client's shot plan covers the avatar's one trigger pull with a held gun (fp3d/held.h)
     const fp3d::firing_scope fp3d_firing( *this, gun, here, target );
+    const int fp3d_hand = fp3d_gun_hand( *this, gun ); // FP3D: which held gun fires (projectile events say)
     if( !gun.is_gun() ) {
         debugmsg( "%s tried to fire non-gun (%s).", get_name(), gun.tname() );
         return 0;
@@ -1121,6 +1150,7 @@ int Character::fire_gun( map &here, const tripoint_bub_ms &target, int shots, it
                 projectile_use_ammo_id.str() ); // FP3D: rockets, 40 mm grenades
         const fp3d::shot_ammo_scope fp3d_ammo( projectile_use_ammo_id.is_null() ? std::string() :
                                                projectile_use_ammo_id.str() ); // FP3D: projectile events name the ammo
+        const fp3d::shot_hand_scope fp3d_hand_scope( fp3d_hand ); // FP3D: and the round's first one the gun's hand
 
         for( damage_unit &elem : proj.impact.damage_units ) {
             elem.amount = enchantment_cache->modify_value( enchant_vals::mod::RANGED_DAMAGE, elem.amount );
