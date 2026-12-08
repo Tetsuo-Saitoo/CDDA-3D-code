@@ -19,6 +19,7 @@
 #include "debug.h"
 #include "enums.h"
 #include "filesystem.h"
+#include "fp3d/boot.h" // FP3D:
 #include "input.h"
 #include "input_context.h"
 #include "input_popup.h"
@@ -2431,6 +2432,9 @@ static bool isForbidden( const cata_path &candidate )
     std::string filename = candidate_path.filename().generic_u8string();
     return filename == PATH_INFO::worldoptions()
            || filename == "mods.json"
+           // FP3D: a world FP3D made stays FP3D's through a reset (fp3d/boot.h owned_world), so its next quick
+           // start or test takes it again instead of a new "<name>-N".
+           || filename == fp3d::owned_world_marker
            || candidate_path.extension().generic_u8string() == ".dict";
 }
 

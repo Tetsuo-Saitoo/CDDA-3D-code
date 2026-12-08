@@ -2720,7 +2720,9 @@ void check_death()
 {
     std::printf( "death:\n" );
     bool hurt = false;
+    std::string world;
     const bool ran = on_sim( [&] {
+        world = world_generator->active_world != nullptr ? world_generator->active_world->world_name : "";
         avatar &u = get_avatar();
         u.set_part_hp_cur( bodypart_id( "torso" ), 0 );
         hurt = u.is_dead_state();
@@ -2753,6 +2755,9 @@ void check_death()
     }
     check( died.load() && polling.load() && asked.empty(), "death: the game ends, the client is asked nothing",
            asked.substr( 0, 160 ) + " " + std::to_string( ms_since( t0 ) / 1000.0 ) + " s" );
+    // CDDA resets the world when its last character dies (WORLD_END "reset"): it stays FP3D's, so the next run takes
+    // it again instead of making a new fp3d-range-N each time.
+    check( !world.empty() && fp3d::owned_world( world ), "death: the reset world keeps FP3D's marker", world );
     // The polling loop never sees a key: only the shutdown ends it.
     fp3d::shutdown();
     const auto t1 = std::chrono::steady_clock::now();
