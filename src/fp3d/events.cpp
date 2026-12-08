@@ -198,7 +198,18 @@ void on_damage( const Creature &target, const Creature *source, const std::strin
 namespace
 {
 thread_local std::string shot_ammo;
+thread_local int shot_hand = 0;
 } // namespace
+
+shot_hand_scope::shot_hand_scope( int hand ) : prev( shot_hand )
+{
+    shot_hand = hand == 1 || hand == 2 ? hand : 0;
+}
+
+shot_hand_scope::~shot_hand_scope()
+{
+    shot_hand = prev;
+}
 
 shot_ammo_scope::shot_ammo_scope( const std::string &itype ) : prev( shot_ammo )
 {
@@ -218,6 +229,8 @@ void on_projectile( const map &here, const Creature *shooter, const std::vector<
     }
     event e;
     e.kind = event_kind::projectile;
+    // the round's first projectile only (taken even when unseen, so no later pellet or shot carries it)
+    e.amount = std::exchange( shot_hand, 0 );
     bool seen = ( shooter != nullptr && player_sees( *shooter ) ) || ( hit != nullptr && player_sees( *hit ) );
     for( const tripoint_bub_ms &p : path ) {
         if( e.path.size() >= max_projectile_path ) {
